@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
 };
 use tauri::webview::PlatformWebview;
 use windows::{
@@ -12,7 +12,7 @@ use windows::{
                 IDCompositionRectangleClip, IDCompositionTarget, IDCompositionVisual,
             },
             Dxgi::IDXGIDevice,
-            Gdi::MapWindowPoints,
+            Gdi::{CreatePolygonRgn, DeleteObject, MapWindowPoints, SetWindowRgn, WINDING},
         },
         UI::{
             HiDpi::GetDpiForWindow,
@@ -26,6 +26,7 @@ use windows::{
 };
 
 thread_local! {
+    static CLIPPED: RefCell<HashSet<isize>>=RefCell::default();
     static HOSTS: RefCell<HashMap<isize, Host>> = RefCell::default();
 }
 
@@ -88,7 +89,7 @@ pub(crate) fn apply(platform: &PlatformWebview, radii: [[f64; 2]; 4]) -> Result<
     let window_key = hwnd.0 as isize;
     let parent_key = parent.0 as isize;
 
-    HOSTS.with_borrow_mut(|hosts| {
+    let result = HOSTS.with_borrow_mut(|hosts| {
         if radii.iter().all(|&[x, y]| x <= 0.0 || y <= 0.0) {
             if let Some(host) = hosts.get_mut(&parent_key) {
                 host.remove(hwnd)?;
@@ -172,5 +173,61 @@ pub(crate) fn apply(platform: &PlatformWebview, radii: [[f64; 2]; 4]) -> Result<
             host.children.insert(window_key, (visual, clip));
             Ok(())
         }
-    })
+    });
+    if result.is_err() && radii.iter().any(|&[x, y]| x > 0. && y > 0.) {
+        // Some hosts reject WS_EX_LAYERED on child windows. Keep native input
+        // and clip the HWND directly when composition is unavailable.
+        apply_region(hwnd, radii)?;
+        CLIPPED.with_borrow_mut(|set| set.insert(window_key));
+        return Ok(());
+    }
+    result?;
+    if CLIPPED.with_borrow_mut(|set| set.remove(&window_key)) {
+        unsafe {
+            SetWindowRgn(hwnd, None, true);
+        }
+    }
+    Ok(())
+}
+
+fn apply_region(hwnd: HWND, radii: [[f64; 2]; 4]) -> Result<()> {
+    use std::f64::consts::FRAC_PI_2;
+    let mut rect = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut rect)?;
+    }
+    let w = f64::from(rect.right);
+    let h = f64::from(rect.bottom);
+    let scale = (f64::from(unsafe { GetDpiForWindow(hwnd) }) / 96.)
+        .min(w / (radii[0][0] + radii[1][0]))
+        .min(w / (radii[3][0] + radii[2][0]))
+        .min(h / (radii[0][1] + radii[3][1]))
+        .min(h / (radii[1][1] + radii[2][1]));
+    let mut points = Vec::new();
+    for (index, [x, y]) in radii.into_iter().enumerate() {
+        let (rx, ry) = (x * scale, y * scale);
+        let cx = if matches!(index, 0 | 3) { rx } else { w - rx };
+        let cy = if index < 2 { ry } else { h - ry };
+        let steps = rx.max(ry).sqrt().ceil().clamp(1., 128.) as usize;
+        for i in 0..=steps {
+            let angle = (index as f64 + 2. + i as f64 / steps as f64) * FRAC_PI_2;
+            points.push(POINT {
+                x: (cx + rx * angle.cos()).round() as i32,
+                y: (cy + ry * angle.sin()).round() as i32,
+            });
+        }
+    }
+    unsafe {
+        let region = CreatePolygonRgn(&points, WINDING);
+        if region.is_invalid() {
+            return Err(Error::from_thread());
+        }
+        // Windows owns the region only after a successful call.
+        if SetWindowRgn(hwnd, Some(region), true) == 0 {
+            let error = Error::from_thread();
+            let _ = DeleteObject(region.into());
+            return Err(error);
+        }
+    }
+    Ok(())
 }
