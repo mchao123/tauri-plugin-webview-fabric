@@ -996,7 +996,7 @@ impl Fabric {
             }
             slot.layout.apply(&view).await?;
             // Verify the rendering path before retiring a working placement.
-            if slot.layout.presentation == Presentation::Preview {
+            if slot.layout.presentation == Presentation::Preview && !slot.layout.texture {
                 let frame = crate::capture::capture_snapshot(&view, PreviewMode::Still)
                     .await
                     .map_err(|message| FabricError {
@@ -1155,7 +1155,7 @@ async fn apply_presentation(
     id: String,
     token: String,
     layout: Layout,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let f = Fabric::new(caller.app_handle());
     let entry = f.find(&id)?;
     let mut p = entry.lock().await;
@@ -1169,6 +1169,7 @@ async fn apply_presentation(
         }
         return Err(error.into());
     }
+    let texture = layout.presentation == Presentation::Preview && layout.texture;
     let previous = p.history.last_mut().ok_or(err("INACTIVE_MOUNT"))?;
     let changed = previous.layout.presentation != layout.presentation;
     let presentation = layout.presentation;
@@ -1183,7 +1184,16 @@ async fn apply_presentation(
             json!({"presentation":presentation}),
         )
     }
-    Ok(())
+    if texture {
+        return crate::texture::start(&view, &caller)
+            .await
+            .map(Some)
+            .map_err(|message| FabricError {
+                code: "TEXTURE_UNAVAILABLE",
+                message,
+            });
+    }
+    Ok(None)
 }
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -1553,9 +1563,10 @@ impl Fabric {
                     .remove(&p.info.generation);
                 p.profile_lock = None;
                 let native = p.label.take().unwrap();
-                let _ = self
-                    .0
-                    .run_on_main_thread(move || crate::capture::forget(&native));
+                let _ = self.0.run_on_main_thread(move || {
+                    crate::texture::stop(&native);
+                    crate::capture::forget(&native);
+                });
                 p.info.revision = serial();
                 self.destroy_native(&mut p, "host-lost").ok();
             }
@@ -1624,6 +1635,19 @@ fn watch_process(webview: Webview) {
     });
 }
 pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    // WebView2 reads this at environment creation, before the first mount.
+    // Leave application-supplied browser switches untouched.
+    #[cfg(fabric_texture)]
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        // SAFETY: this plugin is Windows-only. Windows synchronizes process
+        // environment mutations, including when other threads are running.
+        unsafe {
+            std::env::set_var(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                "--enable-features=msWebView2TextureStream",
+            )
+        };
+    }
     tauri::plugin::Builder::new("webview-fabric")
         .setup(|app, _| {
             app.manage(Registry::default());

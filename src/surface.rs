@@ -48,6 +48,7 @@ async fn reset_child_surface(webview: &Webview, corner_radii: [[f64; 2]; 4]) -> 
             if send.is_closed() {
                 return;
             }
+            crate::texture::stop(&id);
             crate::capture::stop_motion(&id, &platform);
             let _ = send.send(
                 crate::corner_clip::apply(&platform, corner_radii)
@@ -69,6 +70,8 @@ pub(crate) struct Layout {
     pub width: f64,
     pub height: f64,
     pub presentation: Presentation,
+    #[serde(default)]
+    pub texture: bool,
     pub corner_radii: Option<[[f64; 2]; 4]>,
 }
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize, PartialEq)]
@@ -86,6 +89,7 @@ impl Layout {
             width: 1.,
             height: 1.,
             presentation: Presentation::Hidden,
+            texture: false,
             corner_radii: None,
         }
     }
@@ -97,13 +101,20 @@ impl Layout {
             height,
             corner_radii,
             presentation,
+            ..
         } = *self;
         let visible = presentation == Presentation::Native;
         if ![x, y, width, height].iter().all(|n| n.is_finite()) || width <= 0. || height <= 0. {
             return Err("Invalid bounds".into());
         }
 
-        if !visible {
+        if visible {
+            // Restore the real parent before applying native bounds.
+            let id = webview.label().to_owned();
+            webview
+                .with_webview(move |_| crate::texture::stop(&id))
+                .map_err(|e| e.to_string())?;
+        } else {
             reset_child_surface(webview, [[0.0; 2]; 4]).await?;
             set_child_layer(webview, false).await?;
         }
@@ -127,6 +138,7 @@ pub fn close_child(webview: Webview) -> Result<(), String> {
     let id = webview.label().to_owned();
     webview
         .with_webview(move |platform| {
+            crate::texture::stop(&id);
             crate::capture::stop_motion(&id, &platform);
             let _ = crate::corner_clip::apply(&platform, [[0.0; 2]; 4]);
         })

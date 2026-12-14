@@ -288,3 +288,21 @@ test("invalid input and pre-aborted waits never wake a page", async () => {
   assert.equal(calls.length, start);
   await page.close();
 });
+test("preview backend validation, defaults and moves", async () => {
+  const page = await fabric.create({ id: "backend", url: "/" });
+  const element = target();
+  await assert.rejects(page.mount(element, { previewBackend: "bad" }), {
+    code: "INVALID_PREVIEW_BACKEND",
+  });
+  await assert.rejects(page.mount(element, {
+    displayMode: "preview", previewBackend: "texture",
+  }), { code: "TEXTURE_UNAVAILABLE" });
+  const automatic = await page.mount(element);
+  assert.equal(automatic.previewBackend, "auto");
+  assert.equal(automatic.activePreviewBackend, null);
+  const jpeg = await page.mount(target(), { previewBackend: "jpeg" });
+  const moved = await jpeg.moveTo(target());
+  assert.equal(moved.previewBackend, "jpeg");
+  assert.equal(calls.findLast(c => c.cmd === "mount_page").layout.texture, false);
+  await page.close();
+});

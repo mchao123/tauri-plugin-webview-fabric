@@ -1,4 +1,6 @@
-import { call } from "./bridge.js";
+import { call, WebviewError } from "./bridge.js";
+import { TexturePreview, textureAvailable } from "./texturePreview.js";
+export { textureAvailable };
 import { PreviewMotion, PreviewQuality } from "./previewMotion.js";
 
 type ForwardedMouseEvent = {
@@ -135,6 +137,14 @@ function previewClip(
 }
 
 export type Presentation = "native" | "preview" | "hidden";
+export type PreviewBackend = "auto" | "texture" | "jpeg";
+
+export function previewLayout(element: HTMLElement, backend: PreviewBackend) {
+  return {
+    ...layoutFor(element, "preview"),
+    texture: backend === "texture" || (backend === "auto" && textureAvailable()),
+  };
+}
 export function layoutFor(element: HTMLElement, presentation: Presentation) {
   const rect = element.getBoundingClientRect();
   const bounds = webviewBounds(rect);
@@ -165,7 +175,12 @@ export class Surface {
     private readonly id: string,
     private readonly token: string,
     private readonly report: (reason: unknown) => void,
+    private readonly backend: PreviewBackend = "auto",
   ) {}
+  private texture?: TexturePreview;
+  private textureFailed = false;
+  activeBackend: "jpeg" | "texture" | null = null;
+  ready?: Promise<void>;
   private invoke<T = void>(command: string, args: Record<string, unknown>) {
     return call<T>(command, { ...args, token: this.token });
   }
@@ -174,10 +189,21 @@ export class Surface {
   private observed = true;
   private closing = false;
   async force(value: boolean) {
+    if (value && this.backend === "texture" && !textureAvailable())
+      throw new WebviewError("TEXTURE_UNAVAILABLE");
+    const previous = this.forced;
     this.forced = value;
+    this.textureFailed = false;
     this._isObscured = this.forced || this.observed;
     this.resetPreviewRate();
-    await this.sync();
+    try {
+      await this.sync();
+    } catch (error) {
+      this.forced = previous;
+      this._isObscured = previous || this.observed;
+      this.updateBounds();
+      throw error;
+    }
   }
   private visibility = () => this.syncVisibility();
 
@@ -297,7 +323,8 @@ export class Surface {
     this.resizeObserver.observe(this.container);
 
     this.startAutoUpdate();
-    void this.updateBounds();
+    this.ready = this.sync();
+    this.ready.catch(e => { if (!this.closing) this.report(e); });
   }
 
   private ensureContainerPosition(container: HTMLElement) {
@@ -367,6 +394,7 @@ export class Surface {
       }
       if (
         this.presentation === "preview" &&
+        this.activeBackend === "jpeg" &&
         this._isObscured &&
         this.previewInView &&
         !document.hidden &&
@@ -444,7 +472,11 @@ export class Surface {
   }
 
   private clearPreview() {
-    if (!this._isDestroyed) {
+    this.texture?.dispose();
+    this.texture = undefined;
+    this.activeBackend = null;
+    this.textureFailed = false;
+    if (!this._isDestroyed && this.preview) {
       this.stopMotion();
     }
     if (this.previewLayer) this.previewLayer.style.cursor = "default";
@@ -858,7 +890,7 @@ export class Surface {
   }
 
   private positionPreview(
-    frame: HTMLCanvasElement,
+    frame: HTMLCanvasElement | HTMLVideoElement,
     container: HTMLElement,
     rect: DOMRect,
   ) {
@@ -1083,6 +1115,7 @@ export class Surface {
       this._needsUpdateBounds = false;
       const container = this.container;
       if (!container || this.closing) return;
+      if (!this.known && !this.forced) return;
       const layout = layoutFor(
         container,
         this.known && !this.previewInView
@@ -1100,7 +1133,58 @@ export class Surface {
           container,
           container.getBoundingClientRect(),
         );
-      await this.invoke("apply_presentation", { id: this.id, layout });
+      const preview = layout.presentation === "preview";
+      const size = [layout.width, layout.height, window.devicePixelRatio].join("/");
+      if (preview && this.texture?.size === size && !this.textureFailed) {
+        this.positionPreview(this.texture.video, container, container.getBoundingClientRect());
+        continue;
+      }
+      this.texture?.dispose();
+      this.texture = undefined;
+      this.activeBackend = null;
+      const apply = (texture: boolean) =>
+        this.invoke<string | null>("apply_presentation", { id: this.id, layout: { ...layout, texture } });
+      const unavailable = async (error?: unknown): Promise<never> => {
+        await this.invoke("apply_presentation", {
+          id: this.id, layout: layoutFor(container, "hidden"),
+        });
+        this.presentation = "hidden";
+        this.setForwardingListeners(false);
+        if (this.previewLayer) this.previewLayer.style.pointerEvents = "none";
+        throw new WebviewError("TEXTURE_UNAVAILABLE", error ? String(error) : undefined);
+      };
+      if (preview && this.backend !== "jpeg" && !this.textureFailed && textureAvailable()) {
+        try {
+          const id = await apply(true);
+          if (this.closing) return;
+          if (!id || !this.previewLayer) throw new WebviewError("TEXTURE_UNAVAILABLE");
+          const texture = this.texture = new TexturePreview(size);
+          this.positionPreview(texture.video, container, container.getBoundingClientRect());
+          this.previewLayer.append(texture.video);
+          await texture.connect(id, () => {
+            if (this.closing || this.texture !== texture) return;
+            this.textureFailed = true;
+            this.updateBounds();
+          });
+          if (this.closing) return;
+          this.preview?.remove();
+          this.preview = null;
+          this.activeBackend = "texture";
+        } catch (error) {
+          if (this.closing) return;
+          this.texture?.dispose();
+          this.texture = undefined;
+          if (error instanceof WebviewError && error.code !== "TEXTURE_UNAVAILABLE") throw error;
+          this.textureFailed = true;
+          if (this.backend === "texture") return unavailable(error);
+          await apply(false);
+          this.activeBackend = "jpeg";
+        }
+      } else {
+        if (preview && this.backend === "texture") return unavailable();
+        await apply(false);
+        if (preview) this.activeBackend = "jpeg";
+      }
       if (this.closing) return;
       if (this.presentation !== layout.presentation) {
         this.presentation = layout.presentation;

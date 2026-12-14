@@ -1,8 +1,8 @@
 ﻿import { Channel } from "@tauri-apps/api/core";
 import { call, WebviewError } from "./bridge.js";
-import { Surface, layoutFor, type Presentation } from "./surface.js";
+import { Surface, previewLayout, textureAvailable, type Presentation, type PreviewBackend } from "./surface.js";
 export { WebviewError };
-export type { Presentation };
+export type { Presentation, PreviewBackend };
 
 export type PageState =
   | "logical"
@@ -13,6 +13,10 @@ export type PageState =
   | "closed"
   | "crashed";
 export type DisplayMode = "auto" | "preview";
+export interface MountOptions {
+  displayMode?: DisplayMode;
+  previewBackend?: PreviewBackend;
+}
 export type UserProfile = "ephemeral" | "main" | { custom: string };
 
 export type Release = () => Promise<void>;
@@ -273,7 +277,7 @@ async function receive(event: FabricEvent & { request?: number }) {
     await call("resolve_hook", {
       request: event.request,
       result: mount?.element.isConnected
-        ? layoutFor(mount.element, "preview")
+        ? previewLayout(mount.element, mount.previewBackend)
         : false,
     });
     return;
@@ -471,10 +475,10 @@ export class WebviewPage {
     );
   }
   /** @internal */
-  attach(element: HTMLElement, mode: DisplayMode, replace?: string) {
+  attach(element: HTMLElement, mode: DisplayMode, replace?: string, backend: PreviewBackend = "auto") {
     return this.register(
       async () => {
-        const mount = await attach(this, element, mode, replace);
+        const mount = await attach(this, element, mode, backend, replace);
         if (slots.has(mount.token)) this.resources.add(mount.unmount);
         return mount;
       },
@@ -528,8 +532,8 @@ export class WebviewPage {
       ),
     );
   }
-  mount(element: HTMLElement, options: { displayMode?: DisplayMode } = {}) {
-    return this.attach(element, options.displayMode ?? "auto");
+  mount(element: HTMLElement, options: MountOptions = {}) {
+    return this.attach(element, options.displayMode ?? "auto", undefined, options.previewBackend);
   }
   get generation() {
     return this.info.generation;
@@ -873,13 +877,18 @@ async function attach(
   page: WebviewPage,
   element: HTMLElement,
   mode: DisplayMode,
+  backend: PreviewBackend,
   replace?: string,
 ) {
   if (!element?.isConnected || element.ownerDocument !== document)
     throw new WebviewError("CONTAINER_INVALID");
   if (occupied.has(element)) throw new WebviewError("CONTAINER_OCCUPIED");
   if (page.state === "closed") throw new WebviewError("PAGE_CLOSED");
-  const mount = new WebviewMount(page, element, mode);
+  if (!["auto", "texture", "jpeg"].includes(backend))
+    throw new WebviewError("INVALID_PREVIEW_BACKEND");
+  if (mode === "preview" && backend === "texture" && !textureAvailable())
+    throw new WebviewError("TEXTURE_UNAVAILABLE");
+  const mount = new WebviewMount(page, element, mode, backend);
   occupied.set(element, mount);
   slots.set(mount.token, mount);
   monitor();
@@ -889,11 +898,19 @@ async function attach(
       generation: page.info.generation,
       clientId,
       token: mount.token,
-      layout: layoutFor(element, "preview"),
+      layout: previewLayout(element, backend),
       replace,
     });
     if (replace) slots.get(replace)?.release();
     apply(info);
+    if (mode === "preview" && backend === "texture") {
+      try {
+        await mount.ready();
+      } catch (error) {
+        await mount.unmount();
+        throw error;
+      }
+    }
     if (!element.isConnected) {
       await mount.unmount();
       throw new WebviewError("CONTAINER_INVALID");
@@ -914,7 +931,15 @@ export class WebviewMount {
     readonly page: WebviewPage,
     readonly element: HTMLElement,
     private mode: DisplayMode,
+    readonly previewBackend: PreviewBackend = "auto",
   ) {}
+  /** @internal */
+  ready() {
+    return this.surface?.ready;
+  }
+  get activePreviewBackend() {
+    return this.surface?.activeBackend ?? null;
+  }
   /** @internal */
   setCursor(cursor: string) {
     this.surface?.setCursor(cursor);
@@ -937,7 +962,7 @@ export class WebviewMount {
     }
     this.surface = new Surface(this.page.id, this.token, (e) => {
       if (this.active) report(this.page.info, e);
-    });
+    }, this.previewBackend);
     this.surface.start(this.element, this.mode === "preview");
   }
   /** @internal */
@@ -960,7 +985,7 @@ export class WebviewMount {
     if (this.page.disposed) throw new WebviewError("HANDLE_DISPOSED");
     if (!this.active) throw new WebviewError("INACTIVE_MOUNT");
     if (element === this.element) return this;
-    return this.page.attach(element, this.mode, this.token);
+    return this.page.attach(element, this.mode, this.token, this.previewBackend);
   }
   async setDisplayMode(mode: DisplayMode) {
     if (this.page.disposed) throw new WebviewError("HANDLE_DISPOSED");

@@ -12,6 +12,8 @@ mod desktop;
 #[cfg(windows)]
 mod surface;
 #[cfg(windows)]
+mod texture;
+#[cfg(windows)]
 pub use desktop::{
     DocumentState, Fabric, FabricError, FramePolicy, IdleAction, InitScript, KeepAlive, Navigation,
     PageInfo, PageOptions, ScriptTiming, UserProfile, init,

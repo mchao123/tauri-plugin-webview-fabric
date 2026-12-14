@@ -9,6 +9,7 @@ repository = "https://github.com/mchao123/tauri-plugin-webview-fabric"
 include = ["/src/**", "/permissions/**", "/build.rs", "/LICENSE", "/README*.md", "/docs/github-overlay.png"]
 
 [build-dependencies]
+cc = "1"
 tauri-plugin = { version = "2", features = ["build"] }
 
 [dependencies]
