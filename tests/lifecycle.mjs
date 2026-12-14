@@ -17,7 +17,7 @@ const document = {
 const target = () => ({
   ownerDocument: document,
   isConnected: true,
-  prepend() {},
+  append() {},
   getBoundingClientRect: () => ({ x: 11.3, y: 8, width: 400, height: 300 }),
 });
 Object.assign(globalThis, {

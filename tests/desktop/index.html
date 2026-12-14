@@ -68,6 +68,10 @@
         (e) => assert(e.code === "HOOK_REJECTED", e),
       );
       await veto();
+      const inner = document.createElement("div");
+      inner.style.cssText = "position:absolute;inset:0;background:lime;z-index:9999";
+      inner.innerHTML = "<span>Placeholder</span>";
+      target.append(inner);
       const mount = await page.mount(target);
       await check("page title", () => page.title === "fabric");
       await page.navigate(url + "/history");
@@ -81,6 +85,11 @@
       await page.stop();
       const [native] = await invoke("children");
       assert(native, "no native view");
+      await check("children should not obscure",()=>mount.presentation==="native");
+      inner.style.zIndex="2147483647";
+      target.append(inner);
+      await wait(250);
+      assert(mount.presentation==="native","dynamic child obscured mount");
       const overlay = document.createElement("div");
       overlay.style.cssText =
         "position:fixed;left:20px;top:20px;width:50px;height:60px;background:black;z-index:20";
@@ -93,6 +102,12 @@
           .getImageData(120, 90, 1, 1).data;
         return r > 180 && g < 60 && b < 60;
       });
+      const canvas = target.querySelector("canvas");
+      const layer = canvas.parentElement;
+      assert(document.elementFromPoint(100,100)===layer,"preview below placeholder");
+      assert(document.elementFromPoint(25,25)===overlay,"preview above external overlay");
+      assert(getComputedStyle(layer).borderTopLeftRadius==="10px" && canvas.style.clipPath.includes("round"),"preview radius");
+      assert(document.elementFromPoint(8,8)!==layer,"corner hit testing");
       const send = (cmd, event) =>
         invoke("plugin:webview-fabric|" + cmd, {
           id: page.id,
@@ -106,6 +121,7 @@
         code: "KeyA",
       });
       overlay.remove();
+      inner.remove();
       await f.create({ id: "ready", url: "/unused" });
       await check("automatic takeover", () => !mount.active);
       await send("forward_mouse", { type: "move", x: 5, y: 5 }).then(
@@ -122,6 +138,7 @@
         "native instance changed",
       );
       await mount.unmount();
+      assert(!target.style.isolation,"isolation not restored");
       await Promise.all([page.close(), page.close()]);
       await check(
         "orphaned child",

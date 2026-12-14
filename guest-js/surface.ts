@@ -198,6 +198,7 @@ export class Surface {
   private motionDeadline = 0;
   private motionRetryAt = 0;
   private previewInView = false;
+  private layerObserver: MutationObserver | null = null;
   private visibilityObserver: IntersectionObserver | null = null;
   private pendingPreviews = 0;
   private requestedFrame = 0;
@@ -221,6 +222,7 @@ export class Surface {
   private lastPixelRatio = 0;
 
   private _isDestroyed = false;
+  private restoreIsolation?: () => void;
   private containerPositionOverride: {
     container: HTMLElement;
     value: string;
@@ -271,6 +273,19 @@ export class Surface {
     ++this.mountRevision;
     this.container = target;
     this.ensureContainerPosition(target);
+    // Confine the preview's high z-index to this mount, below external overlays.
+    if (getComputedStyle(target).isolation === "auto") {
+      const value = target.style.getPropertyValue("isolation");
+      const priority = target.style.getPropertyPriority("isolation");
+      target.style.setProperty("isolation", "isolate", "important");
+      this.restoreIsolation = () => {
+        if (
+          target.style.getPropertyValue("isolation") === "isolate" &&
+          target.style.getPropertyPriority("isolation") === "important"
+        )
+          target.style.setProperty("isolation", value, priority);
+      };
+    }
     this.lastRect = null;
     this.observeVisibility(target);
 
@@ -366,12 +381,18 @@ export class Surface {
   }
 
   private observeVisibility(container: HTMLElement) {
-    // Observe the page layer itself so overlays inside the mount point also count.
+    // Observe the top layer within the isolated mount so only external overlays cover it.
     const layer = document.createElement("div");
     layer.style.cssText =
-      "position:absolute;inset:0;overflow:clip;border-radius:inherit;z-index:0;user-select:none;touch-action:none;cursor:default;";
-    container.prepend(layer);
+      "position:absolute;inset:0;overflow:clip;border-radius:inherit;z-index:2147483647;user-select:none;touch-action:none;cursor:default;";
+    container.append(layer);
     this.previewLayer = layer;
+    // Equal z-indices use DOM order. Restore the layer after a framework replaces children.
+    this.layerObserver = new MutationObserver(() => {
+      if (this.previewLayer === layer && container.lastElementChild !== layer)
+        container.append(layer);
+    });
+    this.layerObserver.observe(container, { childList: true });
 
     const trackVisibility = "isVisible" in IntersectionObserverEntry.prototype;
     this.observed = true;
@@ -397,6 +418,8 @@ export class Surface {
 
   private stopAutoUpdate() {
     this.previewInView = false;
+    this.layerObserver?.disconnect();
+    this.layerObserver = null;
     this.visibilityObserver?.disconnect();
     this.visibilityObserver = null;
     this.previewLayer?.remove();
@@ -930,7 +953,7 @@ export class Surface {
       if (!this.preview) {
         const canvas = document.createElement("canvas");
         canvas.style.cssText =
-          "position:absolute;max-width:none;max-height:none";
+          "position:absolute;max-width:none;max-height:none;pointer-events:none;cursor:inherit";
         this.positionPreview(
           canvas,
           container,
@@ -1066,6 +1089,7 @@ export class Surface {
     document.removeEventListener("visibilitychange", this.visibility);
     this.resizeObserver?.disconnect();
     this.stopAutoUpdate();
+    this.restoreIsolation?.();
     if (this.container) this.restoreContainerPosition(this.container);
     this.container = null;
     this.setForwardingListeners(false);
