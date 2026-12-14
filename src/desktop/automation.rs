@@ -447,11 +447,15 @@ impl Fabric {
             .as_ref()
             .map(|m| m.allowed_origins.as_slice())
             .unwrap_or_default();
+        // The cursor tag crosses frames. Never expose the native packet key to postMessage.
+        getrandom::fill(&mut bytes).map_err(native)?;
+        let cursor_tag = format!("{:x}", u128::from_le_bytes(bytes));
         let js = format!(
-            "({})({},{});",
+            "({})({},{},{});",
             include_str!("bootstrap.js"),
             json!(key),
-            json!(origins)
+            json!(origins),
+            json!(cursor_tag)
         );
         Ok((key, js))
     }
@@ -671,6 +675,16 @@ impl Fabric {
             return;
         }
         match kind {
+            "cursor" => {
+                if let Some(slot) = p.active()
+                    && slot.layout.presentation == Presentation::Preview
+                    && let Some(client) = self.reg().clients.lock().unwrap().get(&slot.client)
+                {
+                    let _ = client
+                        .channel
+                        .send(json!({"type":"cursor","token":slot.token,"cursor":data["cursor"]}));
+                }
+            }
             "dom" => {
                 p.info.document.load_state = Some("dom-ready");
                 p.info.revision = serial();

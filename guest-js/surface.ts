@@ -443,6 +443,7 @@ export class Surface {
     if (!this._isDestroyed) {
       this.stopMotion();
     }
+    if (this.previewLayer) this.previewLayer.style.cursor = "default";
     this.preview?.remove();
     if (this.pointerMoveFrame !== null)
       cancelAnimationFrame(this.pointerMoveFrame);
@@ -544,6 +545,16 @@ export class Surface {
 
     FORWARDED_INPUT_EVENTS.add(event);
     document.dispatchEvent(event);
+  }
+
+  setCursor(cursor: string) {
+    // Never load a child page's cursor URL in the trusted host.
+    if (
+      this.previewLayer &&
+      this.presentation === "preview" &&
+      /^[a-z-]+$/.test(cursor)
+    )
+      this.previewLayer.style.cursor = cursor;
   }
 
   private handlePointerMove = (event: PointerEvent) => {

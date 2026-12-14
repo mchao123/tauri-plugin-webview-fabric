@@ -914,7 +914,7 @@ impl Fabric {
             page_url(&p.info.current_url)?
         };
         let mut builder =
-            WebviewBuilder::new(&label, target).initialization_script(bootstrap);
+            WebviewBuilder::new(&label, target).initialization_script_for_all_frames(bootstrap);
         for (i, s) in p.info.options.initialization_scripts.iter().enumerate() {
             builder = builder.initialization_script_for_all_frames(s.js(i as u64))
         }
@@ -1174,6 +1174,9 @@ async fn apply_presentation(
     let presentation = layout.presentation;
     previous.layout = layout;
     if changed {
+        if presentation == Presentation::Preview {
+            let _ = view.eval("window.__wfControl?.resetCursor()");
+        }
         f.event(
             "presentationChanged",
             &p.info,

@@ -175,11 +175,20 @@ const occupied = new WeakMap<HTMLElement, WebviewMount>();
 let connection: Promise<void> | undefined;
 let observer: MutationObserver | undefined;
 
+interface CursorUpdate {
+  type: "cursor";
+  token: string;
+  cursor: string;
+}
 function connect() {
   return (connection ??= call("subscribe", {
     clientId,
-    channel: new Channel<FabricEvent & { request?: number }>(
+    channel: new Channel<CursorUpdate | (FabricEvent & { request?: number })>(
       (event) => {
+        if (event.type === "cursor") {
+          slots.get(event.token)?.setCursor(event.cursor);
+          return;
+        }
         void receive(event).catch(console.error);
       },
     ),
@@ -906,6 +915,10 @@ export class WebviewMount {
     readonly element: HTMLElement,
     private mode: DisplayMode,
   ) {}
+  /** @internal */
+  setCursor(cursor: string) {
+    this.surface?.setCursor(cursor);
+  }
   get active() {
     return !!this.surface;
   }

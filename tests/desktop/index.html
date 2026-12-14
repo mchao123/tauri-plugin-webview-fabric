@@ -213,13 +213,35 @@
       assert(document.elementFromPoint(25,25)===overlay,"preview above external overlay");
       assert(getComputedStyle(layer).borderTopLeftRadius==="10px" && canvas.style.clipPath.includes("round"),"preview radius");
       assert(document.elementFromPoint(8,8)!==layer,"corner hit testing");
+      await page.eval("document.documentElement.style.cursor='crosshair'");
       const send = (cmd, event) =>
         invoke("plugin:webview-fabric|" + cmd, {
           id: page.id,
           token: mount.token,
           event,
         });
-      await send("forward_mouse", { type: "move", x: 5, y: 5 });
+      await send("forward_mouse", { type: "move", x: 50, y: 50 });
+      await check("forwarded cursor",()=>getComputedStyle(layer).cursor==="crosshair");
+      await page.eval("document.documentElement.style.cursor='grab'");
+      await send("forward_mouse", { type:"move",x:60,y:60 });
+      await check("changed cursor",()=>getComputedStyle(layer).cursor==="grab");
+      for (const src of [url+"/cursor", otherOrigin+"/cursor", url+"/nested-cursor"]) {
+        await page.evaluate(async src => {
+          const child = document.createElement("iframe");
+          child.id="cursor-test";
+          child.style.cssText="position:fixed;left:100px;top:20px;width:100px;height:80px;border:0";
+          const loaded=new Promise(resolve=>child.onload=resolve);
+          child.src=src;
+          document.body.append(child);
+          await loaded;
+          return null;
+        },[src]);
+        for(const [x,expected] of [[115,"copy"],[165,"zoom-in"],[70,"grab"],[165,"zoom-in"],[70,"grab"]]){
+          await send("forward_mouse",{type:"move",x,y:50});
+          await check("iframe cursor "+src+" expected "+expected,()=>layer.style.cursor===expected);
+        }
+        await page.eval("document.getElementById('cursor-test').remove()");
+      }
       await send("forward_keyboard", {
         type: "keyDown",
         key: "a",

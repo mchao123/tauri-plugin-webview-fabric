@@ -91,6 +91,17 @@ fn main() {
                     let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(3)));
                     let mut request = [0; 4096];
                     let _ = c.read(&mut request);
+                    if request.starts_with(b"GET /nested-cursor ") {
+                        let _ = write!(
+                            c,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<iframe style='position:fixed;inset:0;width:100%;height:100%;border:0' src='http://127.0.0.1:{second}/cursor'></iframe>"
+                        );
+                        return;
+                    }
+                    if request.starts_with(b"GET /cursor ") {
+                        let _=c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<style>body{margin:0;cursor:zoom-in}div{width:40px;height:80px;cursor:copy}</style><div></div><script>if(window.__FABRIC__||window.__wfControl)document.body.style.display='none'</script>");
+                        return;
+                    }
                     if request.starts_with(b"GET /redirect ") {
                         let _ = write!(
                             c,
