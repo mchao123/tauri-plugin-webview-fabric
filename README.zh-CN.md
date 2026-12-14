@@ -82,6 +82,8 @@ document.querySelector("#toggle")!.addEventListener("click", () => {
 });
 ```
 
+挂载容器内的普通子元素（例如加载占位）位于网页下方，不触发遮挡。预览层在容器内置顶，挂载期间会按需设置 `isolation: isolate`。需要覆盖网页的菜单和弹窗请放在容器外。原生与预览模式均读取容器的 `border-radius`。预览时默认同步主文档及同源、跨域和嵌套 HTTP(S) iframe 的 CSS 光标关键字。各层仅转发当前悬停框架的光标，无需开启业务消息桥或配置 `allowedOrigins`。图片光标使用备用关键字，`auto` 按元素类型近似判断。
+
 自动遮挡检测使用 `IntersectionObserver`，约有 100 ms 延迟。带动画的弹窗可以在打开前调用 `await mount.setDisplayMode("preview")`，关闭后调用 `await mount.setDisplayMode("auto")`。通过 `mount.presentation` 查看当前展示状态 `native`、`preview` 或 `hidden`。
 
 ## 安装与接入
@@ -123,9 +125,9 @@ const mount = await page.mount(document.querySelector<HTMLElement>("#reader")!);
 
 ## 创建、回收和导航
 
-`create` 严格创建，重复 ID 抛出 `DUPLICATE_ID`。`getOrCreate` 并发去重，按初始 URL、`profile` 和 `keepAlive` 校验配置，冲突返回 `CONFIG_CONFLICT`。`get(id)`、`has(id)`、`list()`、`close(id)` 用于查询和管理。
+`create` 严格创建，重复 ID 抛出 `DUPLICATE_ID`。`getOrCreate` 并发去重，按规范化后的全部创建参数校验配置，冲突返回 `CONFIG_CONFLICT`。`get(id)`、`has(id)`、`list()`、`close(id)` 用于查询和管理。
 
-创建时只登记逻辑页面，首次挂载才启动原生 WebView。接受 HTTP(S) 和以 `/` 开头的本地应用路径（如 `/settings.html`），拒绝弹出新窗口。应用负责限制可访问的网址。
+默认按需启动原生 WebView。接受 HTTP(S) 和以 `/` 开头的本地应用路径（如 `/settings.html`），拒绝弹出新窗口。应用负责限制可访问的网址。
 
 在 `create` 或 `getOrCreate` 时选择用户配置。升级后如需继续共享主窗口登录状态，请显式传入 `profile: "main"`。
 
@@ -137,7 +139,7 @@ await WebviewFabric.create({ id: "work", url, profile: { custom: "work" } });
 ```
 
 - 省略或传 `"ephemeral"` 时，每个原生 WebView 使用独立 InPrivate 配置。移动和保活期间保留会话，销毁后重建使用新配置。需要 WebView2 101+。浏览数据由内核管理，插件不扫描或删除一次性目录。WebView2 仍可能保留运行文件和配置目录。
-- `"main"` 共享主窗口的同源 Cookie 和本地存储。优先选择配置中标签为 `main` 的窗口，否则使用配置中的首个窗口。首次挂载时该窗口必须存在。
+- `"main"` 共享主窗口的同源 Cookie 和本地存储。优先选择配置中标签为 `main` 的窗口，否则使用配置中的首个窗口。首次启动原生实例时该窗口必须存在。
 - `{ custom: "work" }` 持久化到应用本地数据目录下的 `webview-fabric/profile-work`。同名共享，不同目录隔离。名称限 1–64 个英文字母、数字、下划线或连字符，区分大小写。
 
 **清理自定义用户数据**
@@ -156,9 +158,62 @@ await WebviewFabric.clearCustomProfile("work");
 | false 或 0   | 第一次卸载后立即关闭，允许先创建再挂载                               |
 | true         | 保留到显式关闭或进程结束                                             |
 
-没有历史容器时，正常关闭窗口会将页面暂存到其他可用窗口。隐藏的页面仍可能播放音频。最后一个窗口关闭会释放原生实例。如果应用自行阻止进程退出，再次挂载会重新加载当前 URL，网页内存、表单和历史记录不会恢复。直接销毁窗口会跳过关闭请求钩子和迁移。进程退出后不持久化。
+没有历史容器时，正常关闭窗口会将页面暂存到其他可用窗口。隐藏的页面仍可能播放音频。最后一个窗口关闭会释放原生实例。如果应用自行阻止进程退出，再次挂载会重新加载初始 URL，网页内存、表单和历史记录不会恢复。直接销毁窗口会跳过关闭请求钩子和迁移。进程退出后不持久化。
 
-`page.navigate(url)` 可在首次挂载前设置地址。`reload()`、`back()`、`forward()`、`stop()` 需要已有原生实例。导航命令完成不代表加载完成。读取 `page.state`、`page.url`、`page.title`、`page.loading` 或 `page.info` 查看状态。
+`page.navigate(url)` 和 `reload()` 可以唤醒原生实例。无实例时 `stop()` 直接完成。可用 `canGoBack` 和 `canGoForward` 判断历史导航是否可用。导航命令完成不代表加载完成。读取 `page.state`、`page.url`、`page.title`、`page.loading` 或 `page.info` 查看状态。
+
+## 后台任务与脚本
+
+**从 0.2.0 升级**时请用 `id` 和 `generation` 比较页面身份。每次 `create`、`get`、`getOrCreate` 和 `list` 都返回独立句柄。同代句柄共享导航和状态。组件退出时调用 `dispose()`，只撤销本句柄的监听、钩子、挂载、动态脚本和保活凭证。已释放句柄的新操作会收到 `HANDLE_DISPOSED`。全局监听需单独注销。`page.close()` 和 `WebviewFabric.close(id, { generation })` 都会关闭所有窗口共享的页面。
+
+有效挂载、任务凭证和进行中的加载会阻止空闲回收。每次 `acquire()` 返回独立、可重复调用的释放函数。上表对应默认的 `idleAction: "close"`。选择 `"release-native"` 后，回收时保留逻辑页面及监听，业务对象删除时请显式关闭。可监听 `nativeCreated` 和 `nativeDestroyed`，通过 `page.nativeGeneration` 判断实例是否重建。后台运行需要至少一个可用宿主窗口。`preload: true` 会立即后台加载，需使用正数或永久保活。需要接收首次加载消息时保持默认懒加载，先订阅再唤醒。
+
+```ts
+const origin = "https://example.com";
+const page = await WebviewFabric.create({
+  id: "reader",
+  url: origin,
+  idleAction: "release-native",
+  keepAlive: 30_000,
+  messaging: { allowedOrigins: [origin] },
+  initializationScripts: [{
+    allowedOrigins: [origin],
+    source: `
+      window.__FABRIC__.on("theme", value => {
+        document.documentElement.dataset.theme = value;
+        window.__FABRIC__.emit("applied", value);
+      });
+    `,
+    runAt: "document-ready",
+  }],
+});
+
+try {
+  await page.onMessage("applied", message => console.log(message.payload));
+  const release = await page.acquire();
+  try {
+    const { documentId } = await page.waitForLoadState("dom-ready");
+    await page.send("theme", "dark", { documentId });
+    const count = await page.evaluate(
+      async (selector: string) => {
+        await document.fonts.ready;
+        return document.querySelectorAll(selector).length;
+      },
+      ["article"],
+      { documentId, timeout: 5000 },
+    );
+    console.log(count);
+  } finally {
+    await release();
+  }
+} finally {
+  await page.dispose();
+}
+```
+
+用 `navigate(url, { waitUntil: "dom-ready", signal })` 等待指定导航。支持 `committed`、`dom-ready` 和 `load` 三个阶段。刷新会更换文档标识，同文档路由跳转则保留它。传入 `documentId` 可防止脚本在替换后的文档中执行。`eval(source)` 确认派发，`evaluate(fn, args)` 等待独立函数执行完成。函数不能依赖宿主闭包，参数和结果限 JSON 数据。等待默认超时 30 秒。超时、取消和释放句柄会结束等待，已派发的脚本仍可能继续运行。
+
+只向可信宿主授予插件权限，只执行可信源码。初始化脚本和消息桥分别配置精确 HTTP(S) 来源。消息桥默认关闭，仅支持主文档。初始化脚本通过 `mainFrameOnly: false` 可覆盖允许来源的 iframe。执行时机可选 `document-start`（默认）、`document-ready` 或 `document-end`。`addInitScript` 返回的移除函数仅影响后续文档。消息不重放，发送前应先注册接收方。
 
 ## Rust
 
@@ -172,6 +227,10 @@ async fn register(app: &tauri::AppHandle) -> Result<(), FabricError> {
         url: "https://github.com/tauri-apps/tauri".into(),
         keep_alive: KeepAlive::default(),
         profile: Default::default(),
+        preload: false,
+        idle_action: Default::default(),
+        initialization_scripts: vec![],
+        messaging: None,
     }).await?;
     Ok(())
 }

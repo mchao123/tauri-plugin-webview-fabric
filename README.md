@@ -82,6 +82,8 @@ document.querySelector("#toggle")!.addEventListener("click", () => {
 });
 ```
 
+Ordinary descendants such as loading placeholders stay behind the WebView and do not trigger preview. The preview layer sits at the top of the mount’s local stacking context. Fabric applies `isolation: isolate` when needed during mounting. Place menus and dialogs outside the mount. Both modes use the mount’s `border-radius`. Preview mirrors CSS cursor keywords on mouse movement in the main document and in same-origin, cross-origin and nested HTTP(S) iframes. Only the hovered frame relays its cursor. This works by default without enabling messaging or configuring `allowedOrigins`. Image cursors use their fallback keyword and `auto` is approximated.
+
 Automatic detection uses `IntersectionObserver` and can take about 100 ms. For an animated dialog, call `await mount.setDisplayMode("preview")` before opening it and `await mount.setDisplayMode("auto")` after closing it. Check `mount.presentation` for `native`, `preview` or `hidden`.
 
 ## Installation
@@ -107,7 +109,7 @@ Register `.plugin(tauri_plugin_webview_fabric::init())` on your Tauri builder. G
 
 ## Move a page between windows
 
-Run this in a second app window with its own empty `#reader` element. Fabric handles the handoff. The first window’s page handle still works.
+Run this in a second app window with its own `#reader` element. Fabric handles the handoff. The first window’s page handle still works.
 
 ```ts
 import { WebviewFabric } from "tauri-plugin-webview-fabric";
@@ -120,7 +122,7 @@ One page has one active mount. A previous mount remains eligible for automatic r
 
 ## Page lifetime
 
-`create` registers a logical page. The first mount creates the native WebView. `getOrCreate` atomically reuses an ID if its initial URL, `profile` and `keepAlive` match. Conflicts return `CONFIG_CONFLICT`. Use `get(id)`, `has(id)`, `list()` and `close(id)` to manage the registry.
+`create` registers a logical page. Native creation is lazy by default. `getOrCreate` atomically reuses an ID if all normalized creation options match. Conflicts return `CONFIG_CONFLICT`. Use `get(id)`, `has(id)`, `list()` and `close(id)` to manage the registry.
 
 Select a profile in `create` or `getOrCreate`. To keep sharing the main login after upgrading, pass `profile: "main"` explicitly.
 
@@ -132,7 +134,7 @@ await WebviewFabric.create({ id: "work", url, profile: { custom: "work" } });
 ```
 
 - Omit `profile` or pass `"ephemeral"` for a separate InPrivate profile per native WebView (WebView2 101+). Moves and keep-alive preserve the session. Rebuilding uses a fresh profile. WebView2 manages private browsing data and can retain runtime files and profile directories. The plugin does not scan or delete them.
-- `"main"` shares same-origin cookies and local storage with the configured `main` window, falling back to the first configured window. It must exist at first mount.
+- `"main"` shares same-origin cookies and local storage with the configured `main` window, falling back to the first configured window. It must exist at native startup.
 - `{ custom: "work" }` persists under `webview-fabric/profile-work` in the app local data directory. Identical names share data. Use 1 to 64 ASCII letters, digits, underscores or hyphens. Names are case-sensitive.
 
 **Clear custom profile data**
@@ -153,11 +155,64 @@ For open profiles this waits for WebView2 to clear browsing data across all page
 
 `await page.close()` releases the whole page. Reusing its ID creates a new instance. Hidden pages may continue playing audio.
 
-On a normal window close, Fabric tries the most recent valid container, then parks the page in another available window. Closing the last window releases the native instance. If the app keeps the process alive, the next mount reloads the current URL. In-memory state, form entries and browsing history are lost. Direct window destruction bypasses the close request and handoff.
+On a normal window close, Fabric tries the most recent valid container, then parks the page in another available window. Closing the last window releases the native instance. If the app keeps the process alive, the next mount reloads the initial URL. In-memory state, form entries and browsing history are lost. Direct window destruction bypasses the close request and handoff.
+
+## Background tasks and scripts
+
+**Migration from 0.2.0** — Every create, get, getOrCreate and list entry has its own handle. Compare `id` and `generation` for identity. Navigation and snapshots are shared. Dispose each component's handle to remove its listeners, hooks, mounts, dynamic scripts and leases. A disposed handle rejects new work with `HANDLE_DISPOSED`. Global listeners need their own unsubscribe. Both `page.close()` and `WebviewFabric.close(id, { generation })` close the shared page.
+
+A mount, lease or active load prevents idle collection. Each `acquire()` returns an independent, idempotent release function. The table above describes the default `idleAction: "close"`. Choose `"release-native"` to keep the logical page and listeners after collection. Explicitly close it when the business object is deleted. Watch `nativeCreated` and `nativeDestroyed` and compare `page.nativeGeneration` to detect rebuilds. A running host window is required. Use `preload: true` for immediate background loading with positive or permanent keep-alive. Leave it off to subscribe before the first load.
+
+```ts
+const origin = "https://example.com";
+const page = await WebviewFabric.create({
+  id: "reader",
+  url: origin,
+  idleAction: "release-native",
+  keepAlive: 30_000,
+  messaging: { allowedOrigins: [origin] },
+  initializationScripts: [{
+    allowedOrigins: [origin],
+    source: `
+      window.__FABRIC__.on("theme", value => {
+        document.documentElement.dataset.theme = value;
+        window.__FABRIC__.emit("applied", value);
+      });
+    `,
+    runAt: "document-ready",
+  }],
+});
+
+try {
+  await page.onMessage("applied", message => console.log(message.payload));
+  const release = await page.acquire();
+  try {
+    const { documentId } = await page.waitForLoadState("dom-ready");
+    await page.send("theme", "dark", { documentId });
+    const count = await page.evaluate(
+      async (selector: string) => {
+        await document.fonts.ready;
+        return document.querySelectorAll(selector).length;
+      },
+      ["article"],
+      { documentId, timeout: 5000 },
+    );
+    console.log(count);
+  } finally {
+    await release();
+  }
+} finally {
+  await page.dispose();
+}
+```
+
+Use `navigate(url, { waitUntil: "dom-ready", signal })` to wait for a specific navigation. Stages are `committed`, `dom-ready` and `load`. A refresh changes the document ID. A same-document route change preserves it. Pass the ID to prevent dispatch into a replacement document. `eval(source)` confirms dispatch. `evaluate(fn, args)` awaits a standalone function with explicit JSON arguments and a JSON result. Waits default to 30 seconds. Timeout, abort and disposal end the wait. Already dispatched code can still run.
+
+Only grant Fabric permissions to trusted host webviews. Use trusted script source. Initialization and messaging have independent, exact HTTP(S) origin lists. Messaging is disabled by default and supports the main document only. Scripts can include allowed iframes with `mainFrameOnly: false`. Choose `document-start` (default), `document-ready` or `document-end`. The release function from `addInitScript` affects future documents. Web messages are live events with no replay. Register the receiver before sending.
 
 ## Navigation and events
 
-Use `page.navigate(url)` with HTTP(S) or an app path such as `/settings.html`. The app controls which destinations to allow. New windows are blocked. `reload()`, `back()`, `forward()` and `stop()` require a native instance. Read `page.state`, `page.url`, `page.title`, `page.loading` or `page.info` to track progress.
+Use `page.navigate(url)` with HTTP(S) or an app path such as `/settings.html`. The app controls which destinations to allow. New windows are blocked. `navigate()` and `reload()` wake a cold page. `stop()` is a no-op on a cold page. Check `canGoBack` and `canGoForward` before using history. Read `page.state`, `page.url`, `page.title`, `page.loading` or `page.info` to track progress.
 
 ```ts
 const off = await WebviewFabric.on("moved", (event) =>
@@ -190,6 +245,10 @@ async fn register(app: &tauri::AppHandle) -> Result<(), FabricError> {
         url: "https://github.com/tauri-apps/tauri".into(),
         keep_alive: KeepAlive::default(),
         profile: Default::default(),
+        preload: false,
+        idle_action: Default::default(),
+        initialization_scripts: vec![],
+        messaging: None,
     }).await?;
     Ok(())
 }
