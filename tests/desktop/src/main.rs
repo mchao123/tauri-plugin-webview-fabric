@@ -80,13 +80,32 @@ fn main() {
     });
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port_number = server.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        for mut c in server.incoming().flatten() {
-            let _ = c.read(&mut [0; 4096]);
-            let _=c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>fabric</title><body style='background:red'>Test</body>");
-        }
-    });
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = other.local_addr().unwrap().port();
+    for listener in [server, other] {
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut c in listener.incoming().flatten() {
+                // A speculative connection must not block both test windows.
+                std::thread::spawn(move || {
+                    let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                    let mut request = [0; 4096];
+                    let _ = c.read(&mut request);
+                    if request.starts_with(b"GET /redirect ") {
+                        let _ = write!(
+                            c,
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{second}/other\r\nConnection: close\r\n\r\n"
+                        );
+                        return;
+                    }
+                    let _ = write!(
+                        c,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<script>window.first=window.installed;window.second={second}</script><title>fabric</title><body style='background:red'>Test</body>"
+                    );
+                });
+            }
+        });
+    }
     tauri::Builder::default()
         .manage(port_number)
         .plugin(tauri_plugin_webview_fabric::init())

@@ -5,8 +5,8 @@
 <script type="module">
   const invoke = window.__TAURI_INTERNALS__.invoke;
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-  const check = async (label, test) => {
-    for (let i = 0; i < 100; i++) {
+  const check = async (label, test, attempts = 100) => {
+    for (let i = 0; i < attempts; i++) {
       if (await test()) return;
       await wait(50);
     }
@@ -27,7 +27,7 @@
       await page.close();
       await invoke("finish", { message: "PASS" });
     } else if (location.search) {
-      await check("second waiting", () => f.has("ready"));
+      await check("second waiting", () => f.has("ready"), 600);
       const page = await f.get("editor");
       let cancel = true;
       await page.on("beforeWindowClose", () => !cancel);
@@ -41,11 +41,116 @@
       await invoke("close_second");
     } else {
       const url = "http://127.0.0.1:" + (await invoke("port"));
+      const options = {
+        id: "worker", url, idleAction: "release-native", keepAlive: 100,
+        messaging: { allowedOrigins: [url] },
+        initializationScripts: [{
+          allowedOrigins: [url],
+          source: `window.installed = 42;
+            __FABRIC__.on("theme", t => __FABRIC__.emit("echo", t));
+            __FABRIC__.emit("ready", true)`
+        }]
+      };
+      const worker = await f.create(options);
+      const peer = await f.get(worker.id);
+      assert(!worker.info.nativeCreated && !JSON.stringify(worker.info).includes("installed"), "snapshot");
+      let ready, echo;
+      await peer.onMessage("ready", msg => ready = msg);
+      await worker.onMessage("echo", msg => echo = msg);
+      const [release, hold] = await Promise.all([worker.acquire(),peer.acquire()]);
+      const initial = await worker.waitForLoadState("load", {timeout: 3000});
+      assert(ready?.documentId === initial.documentId && ready.origin === url, "early message");
+      await worker.send("theme","dark",initial);
+      await check("round trip",()=>echo?.payload==="dark");
+      const result = await worker.evaluate(async n => ({n: await Promise.resolve(n+window.first)}),[1],initial);
+      assert(result.n===43,"async evaluation");
+      const old = worker.info.nativeGeneration;
+      await Promise.all([release(),release()]);
+      await wait(200);
+      assert(peer.info.nativeGeneration===old,"lease lost");
+      const remove = await worker.addInitScript({source:"window.dynamic=1",allowedOrigins:[url]});
+      const next = await peer.navigate(url+"/new",{waitUntil:"dom-ready",timeout:3000});
+      assert(next.documentId!==initial.documentId,"new document");
+      await worker.eval("window.stale=true",initial).then(()=>{throw Error("stale doc")},e=>assert(e.code==="DOCUMENT_CHANGED",e));
+      assert(await worker.evaluate(()=>window.dynamic,[])===1,"dynamic injection");
+      await remove();
+      await peer.reload();
+      await peer.waitForLoadState("load",{timeout:3000});
+      assert(await worker.evaluate(()=>window.dynamic??null,[])===null,"dynamic removal");
+      const expectCode = (promise,code) => promise.then(
+        () => { throw Error("expected "+code) },
+        e => assert(e.code===code,code+" got "+e)
+      );
+      await expectCode(worker.evaluate(()=>{throw Error("expected")},[]),"SCRIPT_ERROR");
+      await expectCode(worker.evaluate(()=>document.body,[]),"SERIALIZATION_FAILED");
+      await expectCode(worker.evaluate(()=>new Promise(()=>{}),[],{timeout:100}),"TIMEOUT");
+      const stale = expectCode(worker.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(5),1500)),[]),"DOCUMENT_CHANGED");
+      await wait(100);
+      await peer.reload();
+      await stale;
+      await peer.waitForLoadState("load",{timeout:3000});
+      const sameDocument=peer.documentId;
+      await peer.eval("history.pushState({},'', '/route')");
+      await check("spa",()=>peer.url.endsWith("/route"));
+      assert(peer.documentId===sameDocument,"SPA document changed");
+      const hash = await peer.navigate(url+"/route#hash",{waitUntil:"load",timeout:3000});
+      assert(hash.documentId===sameDocument,"hash document changed");
+      const oldHandle = await f.get(worker.id);
+      const oldMount = await oldHandle.mount(target);
+      const takeover = document.createElement("div");
+      takeover.style.cssText = "width:200px;height:120px";
+      document.body.append(takeover);
+      const temporary = await f.get(worker.id);
+      await temporary.mount(takeover);
+      assert(!oldMount.active, "expected takeover");
+      await temporary.dispose();
+      await check("fallback after dispose",()=>oldMount.active);
+      await oldHandle.dispose();
+      takeover.remove();
+      const firstNav = peer.navigate(url+"/old",{waitUntil:"load",timeout:3000});
+      const secondNav = peer.navigate(url+"/latest",{waitUntil:"load",timeout:3000});
+      const outcomes=await Promise.allSettled([firstNav,secondNav]);
+      assert(outcomes.some(x=>x.status==="rejected"&&x.reason.code==="NAVIGATION_SUPERSEDED"),"navigation replaced "+JSON.stringify(outcomes));
+      assert(outcomes.some((x,i)=>x.status==="fulfilled"&&x.value.url.endsWith(i?"/latest":"/old")),"navigation mismatch "+JSON.stringify(outcomes));
+      await worker.dispose();
+      await hold();
+      await check("idle release",()=>!peer.info.nativeCreated);
+      assert(await f.has("worker"),"logical page lost");
+      const coldRemove = await peer.addInitScript({source:"window.extra=12",allowedOrigins:[url]});
+      const acquired = await peer.acquire();
+      assert(await peer.evaluate(()=>window.extra,[],{timeout:3000})===12,"cold dynamic init");
+      assert(!peer.canGoBack,"unexpected intermediate history");
+      await coldRemove();
+      assert(peer.info.nativeGeneration!==old,"native generation reused");
+      assert(await peer.evaluate(()=>window.first,[])===42,"rebuild");
+      await acquired();
+      await peer.close();
+      const preloaded = await f.create({...options,id:"preload",preload:true,keepAlive:true});
+      await preloaded.waitForLoadState("load",{timeout:3000});
+      assert(await preloaded.evaluate(()=>window.first,[])===42,"preload injection");
+      const otherOrigin = "http://127.0.0.1:"+await preloaded.evaluate(()=>window.second,[]);
+      await preloaded.addInitScript({source:"window.frameMarker=1",allowedOrigins:[url,otherOrigin],mainFrameOnly:false});
+      await preloaded.reload();
+      await preloaded.waitForLoadState("load",{timeout:3000});
+      const frame = await preloaded.evaluate(async()=>{
+        const child=document.createElement("iframe");
+        const loaded=new Promise(resolve=>child.onload=resolve);
+        child.src="/frame";
+        document.body.append(child);
+        await loaded;
+        return [child.contentWindow.frameMarker,typeof child.contentWindow.installed,typeof child.contentWindow.__FABRIC__];
+      },[],{timeout:3000});
+      assert(frame.join()==="1,undefined,undefined","frame policy "+frame);
+      await preloaded.navigate(url+"/redirect",{waitUntil:"load",timeout:3000});
+      const redirected = await preloaded.evaluate(()=>[location.origin,typeof window.installed,typeof window.__FABRIC__,window.frameMarker],[]);
+      assert(redirected.join()===otherOrigin+",undefined,undefined,1","redirect policy "+redirected);
+      await expectCode(preloaded.send("theme",null),"ORIGIN_NOT_ALLOWED");
+      await preloaded.close();
       const [page, same] = await Promise.all([
         f.getOrCreate({ id: "editor", url }),
         f.getOrCreate({ id: "editor", url }),
       ]);
-      assert(page === same, "duplicate handle");
+      assert(page !== same && page.info === same.info, "duplicate handle");
       assert(!(await invoke("children")).length, "unexpected native page");
       await f.getOrCreate({ id: "editor", url: url + "/different" }).then(
         () => {

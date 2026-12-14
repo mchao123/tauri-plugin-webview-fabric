@@ -13,5 +13,6 @@ mod desktop;
 mod surface;
 #[cfg(windows)]
 pub use desktop::{
-    Fabric, FabricError, KeepAlive, Navigation, PageInfo, PageOptions, UserProfile, init,
+    DocumentState, Fabric, FabricError, FramePolicy, IdleAction, InitScript, KeepAlive, Navigation,
+    PageInfo, PageOptions, ScriptTiming, UserProfile, init,
 };

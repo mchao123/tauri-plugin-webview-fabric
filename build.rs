@@ -1,5 +1,9 @@
 fn main() {
     tauri_plugin::Builder::new(&[
+        "acquire_page",
+        "release_page",
+        "dispatch_script",
+        "init_script",
         "create_page",
         "clear_custom_profile",
         "get_page",

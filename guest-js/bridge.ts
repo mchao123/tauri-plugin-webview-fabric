@@ -4,6 +4,7 @@ export class WebviewError extends Error {
   constructor(
     readonly code: string,
     message = code,
+    readonly phase: "before-dispatch" | "dispatched" | "unknown" = "unknown",
   ) {
     super(message);
     this.name = "WebviewError";

@@ -295,6 +295,18 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the acquire_page command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-acquire-page",
+          "markdownDescription": "Enables the acquire_page command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the acquire_page command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-acquire-page",
+          "markdownDescription": "Denies the acquire_page command without any pre-configured scope."
+        },
+        {
           "description": "Enables the apply_presentation command without any pre-configured scope.",
           "type": "string",
           "const": "allow-apply-presentation",
@@ -355,6 +367,18 @@
           "markdownDescription": "Denies the create_page command without any pre-configured scope."
         },
         {
+          "description": "Enables the dispatch_script command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-dispatch-script",
+          "markdownDescription": "Enables the dispatch_script command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the dispatch_script command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-dispatch-script",
+          "markdownDescription": "Denies the dispatch_script command without any pre-configured scope."
+        },
+        {
           "description": "Enables the forward_keyboard command without any pre-configured scope.",
           "type": "string",
           "const": "allow-forward-keyboard",
@@ -391,6 +415,18 @@
           "markdownDescription": "Denies the get_page command without any pre-configured scope."
         },
         {
+          "description": "Enables the init_script command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-init-script",
+          "markdownDescription": "Enables the init_script command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the init_script command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-init-script",
+          "markdownDescription": "Denies the init_script command without any pre-configured scope."
+        },
+        {
           "description": "Enables the list_pages command without any pre-configured scope.",
           "type": "string",
           "const": "allow-list-pages",
@@ -425,6 +461,18 @@
           "type": "string",
           "const": "deny-navigate-page",
           "markdownDescription": "Denies the navigate_page command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the release_page command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-release-page",
+          "markdownDescription": "Enables the release_page command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the release_page command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-release-page",
+          "markdownDescription": "Denies the release_page command without any pre-configured scope."
         },
         {
           "description": "Enables the resolve_hook command without any pre-configured scope.",
@@ -475,10 +523,10 @@
           "markdownDescription": "Denies the unmount_page command without any pre-configured scope."
         },
         {
-          "description": "Manage application-wide WebView pages from trusted local windows.\n#### This default permission set includes:\n\n- `allow-create-page`\n- `allow-get-page`\n- `allow-list-pages`\n- `allow-mount-page`\n- `allow-unmount-page`\n- `allow-close-page`\n- `allow-navigate-page`\n- `allow-apply-presentation`\n- `allow-capture-frame`\n- `allow-forward-mouse`\n- `allow-forward-keyboard`\n- `allow-subscribe`\n- `allow-set-hooks`\n- `allow-resolve-hook`",
+          "description": "Manage application-wide WebView pages from trusted local windows.\n#### This default permission set includes:\n\n- `allow-acquire-page`\n- `allow-release-page`\n- `allow-dispatch-script`\n- `allow-init-script`\n- `allow-create-page`\n- `allow-get-page`\n- `allow-list-pages`\n- `allow-mount-page`\n- `allow-unmount-page`\n- `allow-close-page`\n- `allow-navigate-page`\n- `allow-apply-presentation`\n- `allow-capture-frame`\n- `allow-forward-mouse`\n- `allow-forward-keyboard`\n- `allow-subscribe`\n- `allow-set-hooks`\n- `allow-resolve-hook`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Manage application-wide WebView pages from trusted local windows.\n#### This default permission set includes:\n\n- `allow-create-page`\n- `allow-get-page`\n- `allow-list-pages`\n- `allow-mount-page`\n- `allow-unmount-page`\n- `allow-close-page`\n- `allow-navigate-page`\n- `allow-apply-presentation`\n- `allow-capture-frame`\n- `allow-forward-mouse`\n- `allow-forward-keyboard`\n- `allow-subscribe`\n- `allow-set-hooks`\n- `allow-resolve-hook`"
+          "markdownDescription": "Manage application-wide WebView pages from trusted local windows.\n#### This default permission set includes:\n\n- `allow-acquire-page`\n- `allow-release-page`\n- `allow-dispatch-script`\n- `allow-init-script`\n- `allow-create-page`\n- `allow-get-page`\n- `allow-list-pages`\n- `allow-mount-page`\n- `allow-unmount-page`\n- `allow-close-page`\n- `allow-navigate-page`\n- `allow-apply-presentation`\n- `allow-capture-frame`\n- `allow-forward-mouse`\n- `allow-forward-keyboard`\n- `allow-subscribe`\n- `allow-set-hooks`\n- `allow-resolve-hook`"
         }
       ]
     }

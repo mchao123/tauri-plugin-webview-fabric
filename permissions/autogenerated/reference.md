@@ -4,6 +4,10 @@ Manage application-wide WebView pages from trusted local windows.
 
 #### This default permission set includes the following:
 
+- `allow-acquire-page`
+- `allow-release-page`
+- `allow-dispatch-script`
+- `allow-init-script`
 - `allow-create-page`
 - `allow-get-page`
 - `allow-list-pages`
@@ -27,6 +31,32 @@ Manage application-wide WebView pages from trusted local windows.
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`webview-fabric:allow-acquire-page`
+
+</td>
+<td>
+
+Enables the acquire_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-acquire-page`
+
+</td>
+<td>
+
+Denies the acquire_page command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>
@@ -161,6 +191,32 @@ Denies the create_page command without any pre-configured scope.
 <tr>
 <td>
 
+`webview-fabric:allow-dispatch-script`
+
+</td>
+<td>
+
+Enables the dispatch_script command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-dispatch-script`
+
+</td>
+<td>
+
+Denies the dispatch_script command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `webview-fabric:allow-forward-keyboard`
 
 </td>
@@ -239,6 +295,32 @@ Denies the get_page command without any pre-configured scope.
 <tr>
 <td>
 
+`webview-fabric:allow-init-script`
+
+</td>
+<td>
+
+Enables the init_script command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-init-script`
+
+</td>
+<td>
+
+Denies the init_script command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `webview-fabric:allow-list-pages`
 
 </td>
@@ -310,6 +392,32 @@ Enables the navigate_page command without any pre-configured scope.
 <td>
 
 Denies the navigate_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-release-page`
+
+</td>
+<td>
+
+Enables the release_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-release-page`
+
+</td>
+<td>
+
+Denies the release_page command without any pre-configured scope.
 
 </td>
 </tr>

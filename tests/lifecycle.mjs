@@ -64,6 +64,8 @@ Object.assign(globalThis, {
             });
             return page;
           }
+          case "list_pages":
+            return [...records.values()];
           case "get_page":
             if (!p) throw { code: "PAGE_NOT_FOUND" };
             return p;
@@ -109,14 +111,15 @@ Object.assign(globalThis, {
   }),
 });
 
-test("one handle per generation and idempotent close", async () => {
+test("independent handles per generation and idempotent close", async () => {
   const options = { id: "one", url: "/local" };
   const [p, q] = await Promise.all([
     fabric.getOrCreate(options),
     fabric.getOrCreate(options),
   ]);
-  assert.equal(p, q);
-  assert.equal(await fabric.get("one"), p);
+  assert.notEqual(p, q);
+  assert.equal(p.info, q.info);
+  assert.notEqual(await fabric.get("one"), p);
   await Promise.all([p.close(), q.close()]);
   assert.equal(await fabric.has("one"), false);
   const replacement = await fabric.create(options);
@@ -202,5 +205,86 @@ test("ordered hooks, rejected before and isolated after exceptions", async () =>
     page: { ...page.info, revision: 0, active: null },
   });
   assert.equal(m.active, true);
+  await page.close();
+});
+
+test("dispose isolates listeners, hooks, moved mounts and leases", async () => {
+  const a = await fabric.create({ id: "owned", url: "/" });
+  const b = (await fabric.list()).find((page) => page.id === a.id);
+  assert.notEqual(a, b);
+  const first = await a.mount(target());
+  const moved = await first.moveTo(target());
+  const release = await a.acquire();
+  const hold = await b.acquire();
+  const callback = () => {
+    count++;
+  };
+  let count = 0;
+  await a.on("title", callback);
+  await b.on("title", callback);
+  await a.on("beforeClose", () => new Promise(() => {}));
+  channel.onmessage({ type: "beforeClose", page: a.info, request: 99 });
+  const cleanup = a.dispose();
+  assert.equal(a.disposed, true);
+  assert.equal(a.dispose(), cleanup);
+  channel.onmessage({ type: "title", page: b.info });
+  await Promise.all([cleanup, release(), release()]);
+  await tick();
+  assert.equal(count, 1);
+  assert.equal(moved.active, false);
+  assert.equal(calls.find((c) => c.request === 99).result, true);
+  const leases = () =>
+    calls.filter((c) => c.cmd === "release_page" && c.id === a.id);
+  assert.equal(leases().length, 1);
+  await assert.rejects(a.close(), { code: "HANDLE_DISPOSED" });
+  await assert.rejects(a.acquire(), { code: "HANDLE_DISPOSED" });
+  await Promise.all([b.dispose(), hold()]);
+  assert.equal(leases().length, 2);
+  await fabric.close(a.id);
+});
+
+test("late acquisition and mount are released before dispose resolves", async () => {
+  const page = await fabric.create({ id: "late", url: "/" });
+  const pending = [
+    page.acquire(),
+    page.mount(target()),
+    page.on("beforeClose", () => false),
+  ];
+  const cleanup = page.dispose();
+  await Promise.all(
+    pending.map((p) => assert.rejects(p, { code: "HANDLE_DISPOSED" })),
+  );
+  await cleanup;
+  for (const cmd of ["release_page", "unmount_page"])
+    assert.equal(
+      calls.filter((c) => c.cmd === cmd && c.id === page.id).length,
+      1,
+    );
+  assert.deepEqual(calls.findLast((c) => c.cmd === "set_hooks").hooks, []);
+  await fabric.close(page.id);
+});
+
+test("invalid input and pre-aborted waits never wake a page", async () => {
+  for (const keepAlive of [-1, 0.5, NaN, Infinity])
+    await assert.rejects(fabric.create({ id: "bad", url: "/", keepAlive }), {
+      code: "INVALID_OPTIONS",
+    });
+  const page = await fabric.create({ id: "cold", url: "/" });
+  const signal = AbortSignal.abort();
+  const cycle = [];
+  cycle.push(cycle);
+  const start = calls.length;
+  await assert.rejects(page.acquire({ signal }), { code: "ABORTED" });
+  await assert.rejects(
+    page.evaluate(() => null, [cycle]),
+    { code: "SERIALIZATION_FAILED", phase: "before-dispatch" },
+  );
+  await assert.rejects(page.navigate("/next", { waitUntil: "load", signal }), {
+    code: "ABORTED",
+  });
+  await assert.rejects(page.waitForLoadState("load"), {
+    code: "NATIVE_UNAVAILABLE",
+  });
+  assert.equal(calls.length, start);
   await page.close();
 });

@@ -1,4 +1,7 @@
+mod automation;
 use crate::surface::{Layout, Presentation, close_child};
+use automation::*;
+pub use automation::{DocumentState, FramePolicy, InitScript, ScriptTiming};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -228,6 +231,14 @@ pub struct PageOptions {
     pub keep_alive: KeepAlive,
     #[serde(default)]
     pub profile: UserProfile,
+    #[serde(default)]
+    pub preload: bool,
+    #[serde(default)]
+    pub idle_action: IdleAction,
+    #[serde(default, skip_serializing)]
+    pub initialization_scripts: Vec<InitScript>,
+    #[serde(default, skip_serializing)]
+    pub messaging: Option<FramePolicy>,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -241,6 +252,12 @@ pub struct PageInfo {
     pub title: String,
     pub loading: bool,
     pub active: Option<String>,
+    pub preloading: bool,
+    pub native_created: bool,
+    pub native_generation: Option<u64>,
+    pub messaging_enabled: bool,
+    #[serde(flatten)]
+    pub document: DocumentState,
 }
 #[derive(Clone)]
 struct Slot {
@@ -250,7 +267,17 @@ struct Slot {
     token: String,
     layout: Layout,
 }
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdleAction {
+    #[default]
+    Close,
+    ReleaseNative,
+}
+
 struct Page {
+    leases: HashMap<String, String>,
+    automation: Automation,
     info: PageInfo,
     label: Option<String>,
     profile_lock: Option<std::fs::File>,
@@ -283,6 +310,7 @@ impl Page {
 }
 type Entry = Arc<AsyncMutex<Page>>;
 struct Client {
+    id: String,
     channel: Channel<Value>,
     hooks: Vec<String>,
     window: String,
@@ -343,12 +371,12 @@ impl Fabric {
     pub async fn get_or_create(&self, options: PageOptions) -> Result<PageInfo> {
         self.insert(options, true).await
     }
-    async fn insert(&self, options: PageOptions, reuse: bool) -> Result<PageInfo> {
+    async fn insert(&self, mut options: PageOptions, reuse: bool) -> Result<PageInfo> {
         if options.id.trim().is_empty() || options.id.len() > 256 {
             return Err(err("INVALID_ID"));
         }
         options.profile.validate()?;
-        page_url(&options.url)?;
+        options.normalize()?;
         {
             let reg = self.reg();
             let mut pages = reg.pages.lock().unwrap();
@@ -361,12 +389,17 @@ impl Fabric {
                     return Err(err("DUPLICATE_ID"));
                 }
                 if info.options != options {
-                    return Err(err("CONFIG_CONFLICT"));
+                    return Err(info.options.conflict(&options));
                 }
                 Ok(info.clone())
             } else {
                 let info = PageInfo {
                     current_url: options.url.clone(),
+                    preloading: options.preload,
+                    messaging_enabled: options.messaging.is_some(),
+                    native_created: false,
+                    native_generation: None,
+                    document: DocumentState::default(),
                     options,
                     generation: serial(),
                     revision: serial(),
@@ -376,6 +409,8 @@ impl Fabric {
                     loading: false,
                 };
                 let mut p = Page {
+                    leases: HashMap::new(),
+                    automation: Automation::default(),
                     info: info.clone(),
                     history: vec![],
                     label: None,
@@ -383,7 +418,9 @@ impl Fabric {
                     idle: serial(),
                     timer: None,
                 };
-                self.schedule(&mut p);
+                if !info.options.preload {
+                    self.schedule(&mut p);
+                }
                 pages.insert(info.options.id.clone(), Arc::new(AsyncMutex::new(p)));
                 reg.snapshots
                     .lock()
@@ -391,15 +428,52 @@ impl Fabric {
                     .insert(info.options.id.clone(), info.clone());
                 drop(pages);
                 self.event("created", &info, json!({}));
+                if info.options.preload {
+                    let f = self.clone();
+                    let entry = f.find(&info.options.id)?;
+                    tauri::async_runtime::spawn(async move {
+                        let mut p = entry.lock().await;
+                        if p.check(info.generation).is_ok()
+                            && p.label.is_none()
+                            && let Err(e) = f.wake(&mut p, None).await
+                        {
+                            p.info.preloading = false;
+                            p.info.document.load_error = Some(e.code);
+                            p.info.revision = serial();
+                            f.event("loadFailed", &p.info, json!({"error":e}));
+                            f.schedule(&mut p);
+                        }
+                    });
+                }
                 Ok(info)
             }
         }
     }
+    fn disconnect(&self, label: &str) {
+        let reg = self.reg();
+        let mut replies = reg.replies.lock().unwrap();
+        let ids: Vec<_> = replies
+            .iter()
+            .filter(|(_, (owner, _))| owner == label)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            if let Some((_, reply)) = replies.remove(&id) {
+                let _ = reply.send(Value::Bool(true));
+            }
+        }
+    }
     fn schedule(&self, p: &mut Page) {
+        p.timer = None;
+        p.idle = serial();
+        if p.info.active.is_some() || !p.leases.is_empty() || p.info.loading {
+            return;
+        }
         let Some(ms) = p.info.options.keep_alive.delay() else {
             return;
         };
-        if ms == 0 && p.label.is_none() {
+        if (ms == 0 || p.info.options.idle_action == IdleAction::ReleaseNative) && p.label.is_none()
+        {
             return;
         }
         let f = self.clone();
@@ -415,7 +489,18 @@ impl Fabric {
             }
             if let Ok(entry) = f.find(&id) {
                 let mut p = entry.lock().await;
-                if p.idle == idle && p.check(g).is_ok() && p.info.active.is_none() {
+                if p.idle == idle
+                    && p.check(g).is_ok()
+                    && p.info.active.is_none()
+                    && p.leases.is_empty()
+                    && !p.info.loading
+                {
+                    if p.info.options.idle_action == IdleAction::ReleaseNative {
+                        if let Err(e) = f.destroy_native(&mut p, "idle") {
+                            f.event("error", &p.info, json!({"error":e}))
+                        }
+                        return;
+                    }
                     if let Err(e) = f
                         .before("beforeClose", &p, json!({"reason":"keepAlive"}))
                         .await
@@ -496,11 +581,93 @@ impl Fabric {
         transient.state = state;
         self.event("stateChanged", &transient, json!({}));
     }
+    fn destroy_native(&self, p: &mut Page, reason: &str) -> Result<()> {
+        if let Some(view) = p.view(&self.0) {
+            let close = close_child(view);
+            if reason != "crashed" {
+                close?
+            }
+        }
+        self.reg()
+            .native_windows
+            .lock()
+            .unwrap()
+            .remove(&p.info.generation);
+        p.label = None;
+        p.profile_lock = None;
+        p.leases.clear();
+        p.automation.reset();
+        p.info.loading = false;
+        p.info.native_created = false;
+        p.info.document = DocumentState::default();
+        p.info.state = if reason == "close" {
+            "closing"
+        } else if reason == "crashed" {
+            p.history.clear();
+            p.info.active = None;
+            "crashed"
+        } else {
+            "logical"
+        };
+        p.info.revision = serial();
+        if let Some(g) = p.info.native_generation.take() {
+            self.event(
+                "nativeDestroyed",
+                &p.info,
+                json!({"nativeGeneration":g,"reason":reason}),
+            )
+        }
+        Ok(())
+    }
+    fn created_native(&self, p: &mut Page, view: &Webview, reason: &str) {
+        self.reg()
+            .native_windows
+            .lock()
+            .unwrap()
+            .insert(p.info.generation, view.window().label().into());
+        p.label = Some(view.label().into());
+        p.info.preloading = false;
+        p.info.native_created = true;
+        p.info.native_generation = Some(serial());
+        p.info.revision = serial();
+        p.info.state = "suspended";
+        self.event(
+            "nativeCreated",
+            &p.info,
+            json!({"nativeGeneration":p.info.native_generation,"reason":reason}),
+        );
+        self.begin_navigation(p);
+    }
+    async fn wake(&self, p: &mut Page, url: Option<String>) -> Result<()> {
+        if p.label.is_some() {
+            return Ok(());
+        }
+        let window = self
+            .0
+            .windows()
+            .into_iter()
+            .find(|(id, _)| !self.reg().closing.lock().unwrap().contains(id))
+            .ok_or(err("NATIVE_UNAVAILABLE"))?
+            .1;
+        if let UserProfile::Custom(name) = &p.info.options.profile {
+            p.profile_lock = Some(profile_lock(&profile_root(&self.0)?, name, false)?);
+        }
+        p.info.current_url = url.unwrap_or_else(|| p.info.options.url.clone());
+        let v = self
+            .build(p, &window)
+            .await
+            .inspect_err(|_| p.profile_lock = None)?;
+        Layout::hidden().apply(&v).await.inspect_err(|_| {
+            p.profile_lock = None;
+            let _ = v.close();
+        })?;
+        self.created_native(p, &v, "background");
+        Ok(())
+    }
     fn finish(&self, p: &mut Page) -> Result<()> {
         self.transition(p, "closing");
-        if let Some(view) = p.view(&self.0) {
-            close_child(view).inspect_err(|_| self.event("stateChanged", &p.info, json!({})))?
-        }
+        self.destroy_native(p, "close")
+            .inspect_err(|_| self.event("stateChanged", &p.info, json!({})))?;
         p.info.revision = serial();
         p.info.state = "closed";
         p.profile_lock = None;
@@ -598,24 +765,35 @@ fn page_url(url: &str) -> Result<WebviewUrl> {
 }
 
 #[tauri::command]
-fn subscribe(caller: Webview, channel: Channel<Value>) {
-    caller.state::<Registry>().clients.lock().unwrap().insert(
+fn subscribe(caller: Webview, client_id: String, channel: Channel<Value>) {
+    let previous = caller.state::<Registry>().clients.lock().unwrap().insert(
         caller.label().into(),
         Client {
+            id: client_id,
             window: caller.window().label().into(),
             channel,
             hooks: vec![],
         },
     );
+    if previous.is_some() {
+        let f = Fabric::new(caller.app_handle());
+        let label = caller.label().to_owned();
+        f.disconnect(&label);
+        let cutoff = serial();
+        tauri::async_runtime::spawn(async move {
+            f.cleanup(label, false, cutoff).await;
+        });
+    }
 }
 #[tauri::command]
-fn set_hooks(caller: Webview, hooks: Vec<String>) {
+fn set_hooks(caller: Webview, client_id: String, hooks: Vec<String>) {
     if let Some(c) = caller
         .state::<Registry>()
         .clients
         .lock()
         .unwrap()
         .get_mut(caller.label())
+        && c.id == client_id
     {
         c.hooks = hooks
     }
@@ -654,7 +832,7 @@ async fn close_page(app: AppHandle, id: String, generation: u64) -> Result<()> {
 }
 
 impl Fabric {
-    fn update(&self, id: String, label: String, kind: &'static str, value: Value) {
+    fn update_title(&self, id: String, label: String, title: String) {
         let f = self.clone();
         tauri::async_runtime::spawn(async move {
             let Ok(entry) = f.find(&id) else { return };
@@ -662,15 +840,9 @@ impl Fabric {
             if p.label.as_ref() != Some(&label) || p.info.state == "closed" {
                 return;
             }
-            match kind {
-                "title" => p.info.title = value.as_str().unwrap_or_default().into(),
-                "loading" => p.info.loading = value == true,
-                "url" => p.info.current_url = value.as_str().unwrap_or_default().into(),
-                "crashed" => p.info.state = "crashed",
-                _ => {}
-            }
+            p.info.title = title;
             p.info.revision = serial();
-            f.event(kind, &p.info, json!({"value":value}));
+            f.event("title", &p.info, json!({"value":p.info.title}));
         });
     }
     async fn main_profile(&self) -> Result<MainProfile> {
@@ -730,11 +902,22 @@ impl Fabric {
         rx.await.map_err(native)?
     }
 
-    async fn build(&self, p: &Page, window: &tauri::Window) -> Result<Webview> {
+    async fn build(&self, p: &mut Page, window: &tauri::Window) -> Result<Webview> {
         let label = format!("wf-{}", serial());
         let id = p.info.options.id.clone();
-        let title_id = id.clone();
-        let builder = WebviewBuilder::new(&label, page_url(&p.info.current_url)?);
+        let title_id = id;
+        let (key, bootstrap) = Self::bootstrap(p)?;
+        let deferred = !p.automation.scripts.is_empty();
+        let target = if deferred {
+            WebviewUrl::External(tauri::Url::parse("about:blank").map_err(native)?)
+        } else {
+            page_url(&p.info.current_url)?
+        };
+        let mut builder =
+            WebviewBuilder::new(&label, target).initialization_script(bootstrap);
+        for (i, s) in p.info.options.initialization_scripts.iter().enumerate() {
+            builder = builder.initialization_script_for_all_frames(s.js(i as u64))
+        }
         let builder = match &p.info.options.profile {
             UserProfile::Ephemeral => {
                 if !supports_profiles() {
@@ -761,30 +944,7 @@ impl Fabric {
         .focused(false)
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .on_document_title_changed(move |w, title| {
-            Self::new(w.app_handle()).update(
-                title_id.clone(),
-                w.label().into(),
-                "title",
-                json!(title),
-            )
-        })
-        .on_page_load(move |w, payload| {
-            let f = Self::new(w.app_handle());
-            f.update(
-                id.clone(),
-                w.label().into(),
-                "url",
-                json!(payload.url().as_str()),
-            );
-            f.update(
-                id.clone(),
-                w.label().into(),
-                "loading",
-                json!(matches!(
-                    payload.event(),
-                    tauri::webview::PageLoadEvent::Started
-                )),
-            );
+            Self::new(w.app_handle()).update_title(title_id.clone(), w.label().into(), title)
         });
         let view = window
             .add_child(
@@ -793,42 +953,16 @@ impl Fabric {
                 LogicalSize::new(1., 1.),
             )
             .map_err(native)?;
-        let f = self.clone();
-        let id = p.info.options.id.clone();
-        view.with_webview(move |platform| unsafe {
-            if let Ok(core) = platform.controller().CoreWebView2() {
-                let source_f = f.clone();
-                let source_id = id.clone();
-                let source_label = label.clone();
-                let source =
-                    webview2_com::SourceChangedEventHandler::create(Box::new(move |core, _| {
-                        if let Some(core) = core {
-                            let mut url = windows::core::PWSTR::null();
-                            core.Source(&mut url)?;
-                            source_f.update(
-                                source_id.clone(),
-                                source_label.clone(),
-                                "url",
-                                json!(webview2_com::CoTaskMemPWSTR::from(url).to_string()),
-                            );
-                        }
-                        Ok(())
-                    }));
-                let mut token = 0;
-                let _ = core.add_SourceChanged(&source, &mut token);
-                let handler =
-                    webview2_com::ProcessFailedEventHandler::create(Box::new(move |_, _| {
-                        f.update(id.clone(), label.clone(), "crashed", Value::Null);
-                        Ok(())
-                    }));
-                let mut token = 0;
-                let _ = core.add_ProcessFailed(&handler, &mut token);
-            }
-        })
-        .inspect_err(|_| {
+        self.observe(&view, p, key).await.inspect_err(|_| {
             let _ = view.close();
-        })
-        .map_err(native)?;
+        })?;
+        if deferred {
+            view.navigate(self.target(&p.info.current_url)?)
+                .inspect_err(|_| {
+                    let _ = view.close();
+                })
+                .map_err(native)?
+        }
         Ok(view)
     }
     async fn place(&self, p: &mut Page, slot: Slot, replace: Option<&str>) -> Result<()> {
@@ -844,6 +978,7 @@ impl Fabric {
                 if let UserProfile::Custom(name) = &p.info.options.profile {
                     p.profile_lock = Some(profile_lock(&profile_root(&self.0)?, name, false)?);
                 }
+                p.info.current_url = p.info.options.url.clone();
                 self.build(p, &dest)
                     .await
                     .inspect_err(|_| p.profile_lock = None)?
@@ -899,7 +1034,9 @@ impl Fabric {
             .lock()
             .unwrap()
             .insert(p.info.generation, slot.window.clone());
-        p.label = Some(view.label().into());
+        if old.is_none() {
+            self.created_native(p, &view, "mount");
+        }
         p.timer = None;
         p.idle = serial();
         p.history
@@ -934,7 +1071,13 @@ impl Fabric {
         p.timer = None;
         p.idle = serial();
         self.event("unmounted", &p.info, json!({"from":token}));
+        if !p.leases.is_empty() {
+            return Ok(());
+        }
         if p.info.options.keep_alive.delay() == Some(0) {
+            if p.info.options.idle_action == IdleAction::ReleaseNative {
+                return self.destroy_native(p, "idle");
+            }
             if let Err(error) = self
                 .before("beforeClose", p, json!({"reason":"keepAlive"}))
                 .await
@@ -951,6 +1094,7 @@ impl Fabric {
 #[tauri::command]
 async fn mount_page(
     caller: Webview,
+    client_id: String,
     id: String,
     generation: u64,
     token: String,
@@ -961,6 +1105,7 @@ async fn mount_page(
     let entry = f.find(&id)?;
     let mut p = entry.lock().await;
     p.check(generation)?;
+    f.check_client(&caller, &client_id)?;
     if let Some(t) = &replace {
         p.validate(&caller, t)?;
     }
@@ -995,7 +1140,9 @@ async fn unmount_page(caller: Webview, id: String, generation: u64, token: Strin
     }
     if p.info.active.as_ref() == Some(&token) {
         p.validate(&caller, &token)?;
-        f.detach(&mut p).await?
+        if !f.fallback(&mut p, &token).await {
+            f.detach(&mut p).await?
+        }
     } else {
         p.history
             .retain(|s| s.token != token || s.client != caller.label())
@@ -1102,38 +1249,54 @@ pub enum Navigation {
     Stop,
 }
 impl Fabric {
+    fn target(&self, url: &str) -> Result<tauri::Url> {
+        Ok(match page_url(url)? {
+            WebviewUrl::External(u) => u,
+            WebviewUrl::App(_) => {
+                let mut base = tauri::Url::parse("http://tauri.localhost/").unwrap();
+                if cfg!(debug_assertions)
+                    && let Some(dev) = &self.0.config().build.dev_url
+                {
+                    base = dev.clone()
+                }
+                base.join(url).map_err(native)?
+            }
+            _ => return Err(err("INVALID_URL")),
+        })
+    }
     pub async fn navigate(&self, id: &str, action: Navigation) -> Result<()> {
         let g = self.get(id).await?.generation;
-        self.navigate_generation(id, g, action).await
+        self.navigate_generation(id, g, action).await.map(|_| ())
     }
-    async fn navigate_generation(&self, id: &str, g: u64, action: Navigation) -> Result<()> {
+    async fn navigate_generation(&self, id: &str, g: u64, action: Navigation) -> Result<PageInfo> {
         let entry = self.find(id)?;
         let mut p = entry.lock().await;
         p.check(g)?;
-        if let Navigation::Navigate(url) = action {
-            let target = page_url(&url)?;
-            if let Some(v) = p.view(&self.0) {
-                let u = match target {
-                    WebviewUrl::External(u) => u,
-                    WebviewUrl::App(_) => {
-                        let mut base = tauri::Url::parse("http://tauri.localhost/").unwrap();
-                        if cfg!(debug_assertions)
-                            && let Some(dev) = &self.0.config().build.dev_url
-                        {
-                            base = dev.clone()
-                        }
-                        base.join(&url).map_err(native)?
-                    }
-                    _ => return Err(err("INVALID_URL")),
-                };
-                v.navigate(u).map_err(native)?;
-            } else {
-                p.info.revision = serial();
-                p.info.current_url = url.clone();
-                self.event("url", &p.info, json!({"value":url}))
-            }
-            return Ok(());
+        if p.label.is_none() {
+            match action {
+                Navigation::Navigate(url) => {
+                    page_url(&url)?;
+                    self.wake(&mut p, Some(url)).await
+                }
+                Navigation::Reload => self.wake(&mut p, None).await,
+                Navigation::Stop => Ok(()),
+                _ => Err(err("HISTORY_UNAVAILABLE")),
+            }?;
+            return Ok(p.info.clone());
         }
+        if let Navigation::Navigate(url) = action {
+            let v = p.view(&self.0).ok_or(err("NATIVE_UNAVAILABLE"))?;
+            let target = self.target(&url)?;
+            v.navigate(target.clone()).map_err(native)?;
+            self.submitted(&mut p, target);
+            return Ok(p.info.clone());
+        }
+        if matches!(action, Navigation::Back) && !p.info.document.can_go_back
+            || matches!(action, Navigation::Forward) && !p.info.document.can_go_forward
+        {
+            return Err(err("HISTORY_UNAVAILABLE"));
+        }
+        let stop = matches!(action, Navigation::Stop);
         let v = p.view(&self.0).ok_or(err("WINDOW_UNAVAILABLE"))?;
         let (tx, rx) = oneshot::channel();
         v.with_webview(move |platform| unsafe {
@@ -1159,7 +1322,11 @@ impl Fabric {
             .map_err(|message| FabricError {
                 code: "NAVIGATION_FAILED",
                 message,
-            })
+            })?;
+        if !stop {
+            self.begin_navigation(&mut p)
+        }
+        Ok(p.info.clone())
     }
 }
 #[tauri::command]
@@ -1168,7 +1335,7 @@ async fn navigate_page(
     id: String,
     generation: u64,
     action: Navigation,
-) -> Result<()> {
+) -> Result<PageInfo> {
     Fabric(app)
         .navigate_generation(&id, generation, action)
         .await
@@ -1289,16 +1456,7 @@ impl Fabric {
                         .unwrap()
                         .insert(p.info.generation, dest.label().into());
                 } else {
-                    close_child(v)?;
-                    self.reg()
-                        .native_windows
-                        .lock()
-                        .unwrap()
-                        .remove(&p.info.generation);
-                    p.label = None;
-                    p.profile_lock = None;
-                    p.info.title.clear();
-                    p.info.loading = false;
+                    self.destroy_native(&mut p, "host-lost")?;
                 }
                 if p.info.active.is_some() {
                     self.detach(&mut p).await?
@@ -1326,6 +1484,26 @@ impl Fabric {
                 }
             };
             let active = p.active().is_some_and(gone);
+            let clients = self
+                .reg()
+                .clients
+                .lock()
+                .unwrap()
+                .values()
+                .map(|c| c.id.clone())
+                .collect::<HashSet<_>>();
+            let count = p.leases.len();
+            p.leases.retain(|_, id| clients.contains(id));
+            let Page {
+                automation, leases, ..
+            } = &mut *p;
+            automation
+                .requests
+                .retain(|token, _| leases.contains_key(token));
+            p.remove_scripts(&self.0, &clients).await;
+            if count != p.leases.len() {
+                self.schedule(&mut p)
+            }
             if window && p.label.is_some() && p.view(&self.0).is_none() {
                 self.reg()
                     .native_windows
@@ -1338,14 +1516,71 @@ impl Fabric {
                     .0
                     .run_on_main_thread(move || crate::capture::forget(&native));
                 p.info.revision = serial();
-                p.info.state = "logical";
+                self.destroy_native(&mut p, "host-lost").ok();
             }
-            if active && let Err(e) = self.detach(&mut p).await {
-                self.event("error", &p.info, json!({"error":e}));
+            if active && let Some(token) = p.info.active.clone() {
+                p.history.retain(|s| s.token == token || !gone(s));
+                if !self.fallback(&mut p, &token).await
+                    && let Err(e) = self.detach(&mut p).await
+                {
+                    self.event("error", &p.info, json!({"error":e}));
+                }
             }
             p.history.retain(|s| !gone(s));
         }
     }
+}
+impl Fabric {
+    fn client_gone(&self, label: String) {
+        if self.reg().clients.lock().unwrap().remove(&label).is_none() {
+            return;
+        }
+        self.disconnect(&label);
+        let cutoff = serial();
+        let f = self.clone();
+        tauri::async_runtime::spawn(async move {
+            f.cleanup(label, false, cutoff).await;
+        });
+    }
+}
+
+fn watch_process(webview: Webview) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED as BROWSER_EXIT,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED as RENDER_EXIT,
+    };
+    let f = Fabric::new(webview.app_handle());
+    let label = webview.label().to_owned();
+    let _ = webview.with_webview(move |platform| unsafe {
+        if let Ok(core) = platform.controller().CoreWebView2() {
+            let handler =
+                webview2_com::ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let mut kind = Default::default();
+                        args.ProcessFailedKind(&mut kind)?;
+                        if matches!(kind, BROWSER_EXIT | RENDER_EXIT) {
+                            f.client_gone(label.clone());
+                            let f = f.clone();
+                            let label = label.clone();
+                            tauri::async_runtime::spawn(async move {
+                                for entry in f.entries() {
+                                    let mut p = entry.lock().await;
+                                    if p.label.as_ref() == Some(&label) {
+                                        let _ = f.destroy_native(&mut p, "crashed");
+                                        f.event("crashed", &p.info, json!({}));
+                                        f.schedule(&mut p);
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    Ok(())
+                }));
+            let mut token = 0;
+            let _ = core.add_ProcessFailed(&handler, &mut token);
+        }
+    });
 }
 pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("webview-fabric")
@@ -1353,22 +1588,10 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             app.manage(Registry::default());
             Ok(())
         })
+        .on_webview_ready(watch_process)
         .on_page_load(|webview, payload| {
-            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-                && webview
-                    .state::<Registry>()
-                    .clients
-                    .lock()
-                    .unwrap()
-                    .remove(webview.label())
-                    .is_some()
-            {
-                let f = Fabric::new(webview.app_handle());
-                let label = webview.label().to_string();
-                let cutoff = serial();
-                tauri::async_runtime::spawn(async move {
-                    f.cleanup(label, false, cutoff).await;
-                });
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                Fabric::new(webview.app_handle()).client_gone(webview.label().to_owned());
             }
         })
         .on_event(|app, event| {
@@ -1413,11 +1636,14 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
                 }
                 WindowEvent::Destroyed => {
                     f.reg().closing.lock().unwrap().remove(&label);
-                    f.reg()
-                        .clients
-                        .lock()
-                        .unwrap()
-                        .retain(|_, c| c.window != label);
+                    f.reg().clients.lock().unwrap().retain(|id, c| {
+                        if c.window == label {
+                            f.disconnect(id);
+                            false
+                        } else {
+                            true
+                        }
+                    });
                     let cutoff = serial();
                     tauri::async_runtime::spawn(async move {
                         f.cleanup(label, true, cutoff).await;
@@ -1427,6 +1653,10 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            acquire_page,
+            release_page,
+            dispatch_script,
+            init_script,
             create_page,
             get_page,
             list_pages,
@@ -1458,7 +1688,16 @@ mod tests {
                     url: "/editor".into(),
                     keep_alive: KeepAlive::default(),
                     profile: UserProfile::default(),
+                    preload: false,
+                    idle_action: IdleAction::Close,
+                    initialization_scripts: vec![],
+                    messaging: None,
                 },
+                native_created: false,
+                native_generation: None,
+                preloading: false,
+                messaging_enabled: false,
+                document: DocumentState::default(),
                 generation: 1,
                 revision: 1,
                 state: "logical",
@@ -1467,6 +1706,8 @@ mod tests {
                 title: String::new(),
                 loading: false,
             },
+            leases: HashMap::new(),
+            automation: Automation::default(),
             history: vec![],
             label: None,
             profile_lock: None,

@@ -13,19 +13,65 @@ export type PageState =
   | "closed"
   | "crashed";
 export type DisplayMode = "auto" | "preview";
-export type UserProfile =
-  | "ephemeral"
-  | "main"
-  | { custom: string };
+export type UserProfile = "ephemeral" | "main" | { custom: string };
+
+export type Release = () => Promise<void>;
+export type LoadState = "committed" | "dom-ready" | "load";
+export type ScriptTiming = "document-start" | "document-ready" | "document-end";
+export interface FramePolicy {
+  allowedOrigins: readonly string[];
+  mainFrameOnly?: boolean;
+}
+export interface InitScript extends FramePolicy {
+  source: string;
+  runAt?: ScriptTiming;
+}
+export interface WaitOptions {
+  timeout?: number;
+  signal?: AbortSignal;
+}
+export interface DocumentOptions extends WaitOptions {
+  documentId?: string;
+}
+export interface NavigationResult {
+  navigationId: string;
+  documentId: string;
+  url: string;
+}
+export type JsonValue =
+  null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+export interface PageMessage {
+  payload: JsonValue;
+  origin: string;
+  documentId: string;
+  frameId: string;
+  isMainFrame: boolean;
+}
 
 export interface PageOptions {
+  preload?: boolean;
+  idleAction?: "close" | "release-native";
+  initializationScripts?: readonly InitScript[];
+  messaging?: FramePolicy;
   id: string;
   url: string;
   /** Defaults to an isolated session per native WebView. */
   profile?: UserProfile;
   keepAlive?: boolean | number;
 }
-export interface PageInfo extends Required<PageOptions> {
+export interface PageInfo extends Required<
+  Omit<PageOptions, "initializationScripts" | "messaging">
+> {
+  preloading: boolean;
+  nativeCreated: boolean;
+  nativeGeneration: number | null;
+  navigationId: string | null;
+  documentId: string | null;
+  loadState: LoadState | null;
+  loadError: string | null;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  messagingEnabled: boolean;
   generation: number;
   revision: number;
   state: PageState;
@@ -39,6 +85,16 @@ export type EventName =
   | "beforeMove"
   | "beforeClose"
   | "beforeWindowClose"
+  | "nativeCreated"
+  | "nativeDestroyed"
+  | "message"
+  | "historyChanged"
+  | "navigationStarted"
+  | "navigationCommitted"
+  | "domReady"
+  | "loadFinished"
+  | "loadFailed"
+  | "locationChanged"
   | "created"
   | "mounted"
   | "moved"
@@ -56,6 +112,15 @@ export interface FabricEvent {
   type: EventName;
   pageId: string;
   page: Readonly<PageInfo>;
+  name?: string;
+  message?: PageMessage;
+  reason?: string;
+  nativeGeneration?: number;
+  navigationId?: string;
+  documentId?: string;
+  url?: string;
+  isMainFrame?: boolean;
+  isSameDocument?: boolean;
   from?: string;
   replaced?: string;
   detail?: { targets?: string[]; to?: string; returning?: boolean };
@@ -70,18 +135,54 @@ const listeners = new Set<{
   handler: Handler;
   generation?: number;
 }>();
-const handles = new Map<number, WebviewPage>();
+const watchers = new Set<() => void>();
+const stages: LoadState[] = ["committed", "dom-ready", "load"];
+function validate(value: unknown, seen = new Set<unknown>()) {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    Number.isFinite(value)
+  )
+    return;
+  if (typeof value !== "object" || seen.has(value))
+    throw new WebviewError(
+      "SERIALIZATION_FAILED",
+      undefined,
+      "before-dispatch",
+    );
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) validate(item, seen);
+  } else {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null)
+      throw new WebviewError(
+        "SERIALIZATION_FAILED",
+        undefined,
+        "before-dispatch",
+      );
+    for (const item of Object.values(value)) validate(item, seen);
+  }
+  seen.delete(value);
+}
+type Shared = { info: Readonly<PageInfo>; closing?: Promise<void> };
+const pages = new Map<number, Shared>();
+const clientId = crypto.randomUUID();
 const slots = new Map<string, WebviewMount>();
 const occupied = new WeakMap<HTMLElement, WebviewMount>();
-const snapshots = new WeakMap<WebviewPage, PageInfo>();
+
 let connection: Promise<void> | undefined;
 let observer: MutationObserver | undefined;
 
 function connect() {
   return (connection ??= call("subscribe", {
-    channel: new Channel<FabricEvent & { request?: number }>((event) => {
-      void receive(event).catch(console.error);
-    }),
+    clientId,
+    channel: new Channel<FabricEvent & { request?: number }>(
+      (event) => {
+        void receive(event).catch(console.error);
+      },
+    ),
   }).catch((error) => {
     connection = undefined;
     throw error;
@@ -89,6 +190,7 @@ function connect() {
 }
 function hooks() {
   return call("set_hooks", {
+    clientId,
     hooks: [
       ...new Set(
         [...listeners].map((l) => l.type).filter((t) => t.startsWith("before")),
@@ -119,17 +221,20 @@ async function notify(event: FabricEvent) {
   let result: boolean | string = true;
   for (const l of [...listeners]) {
     if (
+      !listeners.has(l) ||
       l.type !== event.type ||
       (l.generation !== undefined && l.generation !== event.page.generation)
     )
       continue;
     try {
       const reply = await l.handler(event);
+      if (!listeners.has(l)) continue;
       if (event.type.startsWith("before")) {
         if (reply === false) return false;
         if (typeof reply === "string") result = reply;
       }
     } catch (error) {
+      if (!listeners.has(l)) continue;
       if (event.type === "error") console.error(error);
       else report(event.page, error);
       if (event.type.startsWith("before")) return false;
@@ -138,16 +243,20 @@ async function notify(event: FabricEvent) {
   return result;
 }
 function apply(info: PageInfo) {
-  const page = handles.get(info.generation);
+  const page = pages.get(info.generation);
   if (page && page.info.revision > info.revision) return;
-  if (page) snapshots.set(page, Object.freeze({ ...info }));
+  const snapshot = Object.freeze({ ...info });
+  if (page) page.info = snapshot;
+  else if (info.state !== "closed")
+    pages.set(info.generation, { info: snapshot });
   for (const mount of slots.values()) {
     if (mount.page.info.generation !== info.generation) continue;
-    if (info.state === "closed") mount.release();
+    if (info.state === "closed" || info.state === "crashed") mount.release();
     else if (info.active === mount.token) mount.activate();
     else mount.pause();
   }
-  if (info.state === "closed") handles.delete(info.generation);
+  for (const update of watchers) update();
+  if (info.state === "closed") pages.delete(info.generation);
 }
 async function receive(event: FabricEvent & { request?: number }) {
   if (event.request !== undefined && String(event.type) === "measure") {
@@ -165,7 +274,15 @@ async function receive(event: FabricEvent & { request?: number }) {
     await call("resolve_hook", { request: event.request, result });
     return;
   }
-  const previous = handles.get(event.page.generation)?.state;
+  const current = pages.get(event.page.generation)?.info;
+  const previous = current?.state;
+  if (
+    current &&
+    current.revision > event.page.revision &&
+    event.type === "message" &&
+    current.documentId !== event.message?.documentId
+  )
+    return;
   if (event.replaced) slots.get(event.replaced)?.release();
   apply(event.page);
   await notify(event);
@@ -182,13 +299,10 @@ async function receive(event: FabricEvent & { request?: number }) {
   }
 }
 function handle(info: PageInfo) {
-  let page = handles.get(info.generation);
-  if (!page) {
-    page = new WebviewPage(info);
-    handles.set(info.generation, page);
-  }
+  const shared = pages.get(info.generation) ?? { info };
+  pages.set(info.generation, shared);
   apply(info);
-  return page;
+  return new WebviewPage(shared);
 }
 
 export const WebviewFabric = {
@@ -220,26 +334,153 @@ export const WebviewFabric = {
   async clearCustomProfile(name: string) {
     return call("clear_custom_profile", { name });
   },
-  async close(id: string) {
+  async close(id: string, options?: { generation: number }) {
+    if (options) return call("close_page", { id, ...options });
     return (await WebviewFabric.get(id)).close();
   },
   on(type: EventName, handler: Handler) {
     return listen(type, handler);
   },
 };
+function validatePolicy(policy: FramePolicy) {
+  if (
+    !Array.isArray(policy?.allowedOrigins) ||
+    !policy.allowedOrigins.length ||
+    policy.allowedOrigins.some((o) => typeof o !== "string") ||
+    (policy.mainFrameOnly !== undefined &&
+      typeof policy.mainFrameOnly !== "boolean")
+  )
+    throw new WebviewError("INVALID_OPTIONS");
+  if (
+    ("source" in policy && typeof policy.source !== "string") ||
+    ("runAt" in policy &&
+      policy.runAt !== undefined &&
+      !["document-start", "document-ready", "document-end"].includes(
+        String(policy.runAt),
+      ))
+  )
+    throw new WebviewError("INVALID_OPTIONS");
+}
 async function create(options: PageOptions, reuse: boolean) {
   await connect();
+  for (const policy of [
+    ...(options.initializationScripts ?? []),
+    ...(options.messaging ? [options.messaging] : []),
+  ])
+    validatePolicy(policy);
+  const ms = options.keepAlive;
+  if (
+    (options.idleAction !== undefined &&
+      !["close", "release-native"].includes(options.idleAction)) ||
+    (options.preload !== undefined && typeof options.preload !== "boolean")
+  )
+    throw new WebviewError("INVALID_OPTIONS");
+  if (
+    (typeof ms === "number" && (!Number.isSafeInteger(ms) || ms < 0)) ||
+    (options.preload && (ms === false || ms === 0))
+  )
+    throw new WebviewError("INVALID_OPTIONS");
   return handle(await call<PageInfo>("create_page", { options, reuse }));
 }
 
 export class WebviewPage {
-  private closing?: Promise<void>;
-  /** @internal */
-  constructor(info: PageInfo) {
-    snapshots.set(this, Object.freeze({ ...info }));
+  private readonly lifetime = new AbortController();
+  private readonly resources = new Set<Release>();
+  // Retain only registrations that may still deliver a resource after disposal.
+  private readonly pending = new Set<Promise<unknown>>();
+  private cleanup?: Promise<void>;
+  private last?: Readonly<PageInfo>;
+  get disposed() {
+    return this.lifetime.signal.aborted;
   }
+  private check() {
+    if (this.disposed) throw new WebviewError("HANDLE_DISPOSED");
+    if (this.state === "closing") throw new WebviewError("PAGE_CLOSING");
+    if (this.state === "closed") throw new WebviewError("PAGE_CLOSED");
+  }
+  /** Release this handle only. Other handles remain usable. */
+  dispose() {
+    if (this.cleanup) return this.cleanup;
+    this.last = this.info;
+    this.cleanup = Promise.resolve().then(async () => {
+      const results = await Promise.allSettled([
+        ...this.pending,
+        ...Array.from(this.resources, (release) => release()),
+      ]);
+      const errors = results
+        .filter((r) => r.status === "rejected")
+        .map((r) => r.reason);
+      if (errors.length)
+        throw new AggregateError(errors, "Failed to dispose page resources");
+    });
+    this.lifetime.abort();
+    return this.cleanup;
+  }
+  private register<T>(
+    start: () => Promise<T>,
+    release: (value: T) => Promise<void>,
+  ): Promise<T> {
+    try {
+      this.check();
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    const task = start();
+    const cleanup = task.then(
+      async (value) => {
+        if (this.disposed || this.state === "closed") await release(value);
+      },
+      () => {},
+    );
+    this.pending.add(cleanup);
+    const done = () => this.pending.delete(cleanup);
+    cleanup.then(done, done);
+    return task.then((value) => {
+      this.check();
+      return value;
+    });
+  }
+  private own(start: () => Promise<Release>) {
+    return this.register(
+      async () => {
+        const off = await start();
+        let result: Promise<void> | undefined;
+        const release = () =>
+          (result ??= off().then(
+            () => {
+              this.resources.delete(release);
+            },
+            (e) => {
+              result = undefined;
+              throw e;
+            },
+          ));
+        this.resources.add(release);
+        return release;
+      },
+      (release) => release(),
+    );
+  }
+  /** @internal */
+  attach(element: HTMLElement, mode: DisplayMode, replace?: string) {
+    return this.register(
+      async () => {
+        const mount = await attach(this, element, mode, replace);
+        if (slots.has(mount.token)) this.resources.add(mount.unmount);
+        return mount;
+      },
+      (mount) => mount.unmount(),
+    );
+  }
+  /** @internal */
+  forget(release: Release) {
+    this.resources.delete(release);
+  }
+
+  /** @internal */
+  constructor(private readonly shared: Shared) {}
   get info(): Readonly<PageInfo> {
-    return snapshots.get(this)!;
+    return this.last ?? this.shared.info;
   }
   get id() {
     return this.info.id;
@@ -257,20 +498,319 @@ export class WebviewPage {
     return this.info.loading;
   }
   on(type: EventName, handler: Handler) {
-    return listen(type, handler, this.info.generation);
+    return this.own(() =>
+      listen(
+        type,
+        async (event) => {
+          if (this.disposed) return;
+          if (!type.startsWith("before")) return handler(event);
+          let cancel!: () => void;
+          const cancelled = new Promise<void>((resolve) => {
+            cancel = resolve;
+          });
+          this.lifetime.signal.addEventListener("abort", cancel);
+          try {
+            return await Promise.race([handler(event), cancelled]);
+          } finally {
+            this.lifetime.signal.removeEventListener("abort", cancel);
+          }
+        },
+        this.info.generation,
+      ),
+    );
   }
   mount(element: HTMLElement, options: { displayMode?: DisplayMode } = {}) {
-    return attach(this, element, options.displayMode ?? "auto");
+    return this.attach(element, options.displayMode ?? "auto");
   }
-  private action(action: string | { navigate: string }) {
-    return call("navigate_page", {
-      id: this.id,
-      generation: this.info.generation,
-      action,
+  get generation() {
+    return this.info.generation;
+  }
+  get nativeCreated() {
+    return this.info.nativeCreated;
+  }
+  get nativeGeneration() {
+    return this.info.nativeGeneration;
+  }
+  get documentId() {
+    return this.info.documentId;
+  }
+  get canGoBack() {
+    return this.info.canGoBack;
+  }
+  get canGoForward() {
+    return this.info.canGoForward;
+  }
+  private get identity() {
+    return { id: this.id, generation: this.info.generation, clientId };
+  }
+  private async bounded<T>(
+    options: WaitOptions,
+    run: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    this.check();
+    const timeout = options.timeout ?? 30000;
+    if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2147483647)
+      throw new WebviewError("INVALID_OPTIONS");
+    const controller = new AbortController();
+    const abort = () => controller.abort(new WebviewError("ABORTED"));
+    const dispose = () => controller.abort(new WebviewError("HANDLE_DISPOSED"));
+    if (options.signal?.aborted) throw new WebviewError("ABORTED");
+    options.signal?.addEventListener("abort", abort);
+    this.lifetime.signal.addEventListener("abort", dispose);
+    const timer = setTimeout(
+      () => controller.abort(new WebviewError("TIMEOUT")),
+      timeout,
+    );
+    try {
+      const cancelled = new Promise<never>((_, reject) =>
+        controller.signal.addEventListener("abort", () =>
+          reject(controller.signal.reason),
+        ),
+      );
+      return await Promise.race([run(controller.signal), cancelled]);
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", abort);
+      this.lifetime.signal.removeEventListener("abort", dispose);
+    }
+  }
+  private lease(token: string, signal: AbortSignal, documentId?: string) {
+    return this.own(async () => {
+      const params = { ...this.identity, token };
+      const info = await call<PageInfo>("acquire_page", {
+        ...params,
+        documentId,
+      });
+      if (info) apply(info);
+      const release = () => call("release_page", params);
+      if (signal.aborted && !this.disposed) {
+        await release();
+        throw signal.reason;
+      }
+      return release;
     });
   }
-  navigate(url: string) {
-    return this.action({ navigate: url });
+  acquire(options: WaitOptions = {}): Promise<Release> {
+    return this.bounded(options, (signal) =>
+      this.lease(crypto.randomUUID(), signal),
+    );
+  }
+  addInitScript(script: InitScript) {
+    return this.own(async () => {
+      validatePolicy(script);
+      const key = await call<number>("init_script", {
+        ...this.identity,
+        script,
+      });
+      return () => call("init_script", { ...this.identity, key });
+    });
+  }
+  onMessage(name: string, fn: (message: PageMessage) => void) {
+    if (!this.info.messagingEnabled)
+      return Promise.reject(
+        new WebviewError(this.disposed ? "HANDLE_DISPOSED" : "BRIDGE_DISABLED"),
+      );
+    return this.on("message", (event) => {
+      if (event.name === name && event.message) return fn(event.message);
+    });
+  }
+  private observe<T>(
+    signal: AbortSignal,
+    read: () => T | undefined,
+    reply?: Promise<T>,
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const done = () => {
+        watchers.delete(update);
+        signal.removeEventListener("abort", abort);
+      };
+      const fail = (e: unknown) => {
+        done();
+        reject(e);
+      };
+      const abort = () => fail(signal.reason);
+      const update = () => {
+        try {
+          if (signal.aborted) return abort();
+          if (this.state === "closing") return;
+          this.check();
+          if (this.state === "crashed")
+            throw new WebviewError("NATIVE_CRASHED");
+          const result = read();
+          if (result !== undefined) {
+            done();
+            resolve(result);
+          }
+        } catch (e) {
+          fail(e);
+        }
+      };
+      watchers.add(update);
+      signal.addEventListener("abort", abort);
+      reply?.then((value) => {
+        done();
+        resolve(value);
+      }, fail);
+      update();
+    });
+  }
+  private ready(
+    state: LoadState,
+    signal: AbortSignal,
+    documentId?: string,
+    navigationId = this.info.navigationId,
+  ) {
+    if (!stages.includes(state))
+      return Promise.reject(new WebviewError("INVALID_OPTIONS"));
+    const native = this.info.nativeGeneration;
+    return this.observe(signal, () => {
+      const info = this.info;
+      if (documentId !== undefined && info.documentId !== documentId)
+        throw new WebviewError("DOCUMENT_CHANGED");
+      if (
+        navigationId &&
+        info.navigationId &&
+        info.navigationId !== navigationId
+      )
+        throw new WebviewError("NAVIGATION_SUPERSEDED");
+      if (info.loadError) throw new WebviewError(info.loadError);
+      if (!info.nativeCreated) {
+        if (info.preloading && !native) return;
+        throw new WebviewError("NATIVE_UNAVAILABLE");
+      }
+      navigationId ??= info.navigationId;
+      if (navigationId !== info.navigationId)
+        throw new WebviewError("NAVIGATION_SUPERSEDED");
+      if (
+        info.documentId &&
+        navigationId &&
+        info.loadState &&
+        stages.indexOf(info.loadState) >= stages.indexOf(state)
+      ) {
+        return {
+          documentId: info.documentId,
+          navigationId,
+          url: info.currentUrl,
+        };
+      }
+    });
+  }
+  waitForLoadState(
+    state: LoadState,
+    options: DocumentOptions = {},
+  ): Promise<NavigationResult> {
+    return this.bounded(options, (signal) =>
+      this.ready(state, signal, options.documentId),
+    );
+  }
+  private async execute(
+    action: object,
+    options: DocumentOptions,
+    send = false,
+  ): Promise<JsonValue> {
+    return this.bounded(options, async (signal) => {
+      const token = crypto.randomUUID();
+      const requested =
+        options.documentId ?? (send ? this.info.documentId : undefined);
+      if (send && !requested) throw new WebviewError("NATIVE_UNAVAILABLE");
+      const release = await this.lease(token, signal, requested ?? undefined);
+      try {
+        const documentId = send
+          ? requested!
+          : (await this.ready("dom-ready", signal, requested ?? undefined))
+              .documentId;
+        signal.throwIfAborted();
+        this.check();
+        type Response = { result: JsonValue; error?: string; message?: string };
+        const reply = new Promise<JsonValue>((resolve, reject) => {
+          const channel = new Channel<Response>((r) =>
+            r.error
+              ? reject(
+                  new WebviewError(r.error, r.message ?? r.error, "dispatched"),
+                )
+              : resolve(r.result),
+          );
+          call("dispatch_script", {
+            ...this.identity,
+            documentId,
+            token,
+            action,
+            channel,
+          }).then(() => {
+            if ("eval" in action) resolve(null);
+          }, reject);
+        });
+        return await this.observe(
+          signal,
+          () => {
+            if (this.info.documentId !== documentId)
+              throw new WebviewError("DOCUMENT_CHANGED");
+            return undefined;
+          },
+          reply,
+        );
+      } finally {
+        await release();
+      }
+    });
+  }
+  async evaluate<A extends JsonValue[], R extends JsonValue>(
+    fn: (...args: A) => R | Promise<R>,
+    args: A,
+    options: DocumentOptions = {},
+  ): Promise<R> {
+    this.check();
+    validate(args);
+    return (await this.execute(
+      { evaluate: { source: Function.prototype.toString.call(fn), args } },
+      options,
+    )) as R;
+  }
+  async eval(source: string, options: DocumentOptions = {}) {
+    await this.execute({ eval: source }, options);
+  }
+  async send(name: string, payload: JsonValue, options: DocumentOptions = {}) {
+    this.check();
+    if (!this.info.messagingEnabled) throw new WebviewError("BRIDGE_DISABLED");
+    validate(payload);
+    await this.execute({ send: { name, payload } }, options, true);
+  }
+  private async dispatch(action: string | { navigate: string }) {
+    this.check();
+    const info = await call<PageInfo>("navigate_page", {
+      ...this.identity,
+      action,
+    });
+    if (info) apply(info);
+    return info;
+  }
+  private async action(action: string) {
+    await this.dispatch(action);
+  }
+  navigate(url: string): Promise<void>;
+  navigate(
+    url: string,
+    options: WaitOptions & { waitUntil: LoadState },
+  ): Promise<NavigationResult>;
+  async navigate(
+    url: string,
+    options?: WaitOptions & { waitUntil: LoadState },
+  ): Promise<NavigationResult | void> {
+    if (!options) {
+      await this.dispatch({ navigate: url });
+      return;
+    }
+    if (!stages.includes(options.waitUntil))
+      throw new WebviewError("INVALID_OPTIONS");
+    return this.bounded(options, async (signal) => {
+      const info = await this.dispatch({ navigate: url });
+      return this.ready(
+        options.waitUntil,
+        signal,
+        undefined,
+        info.navigationId,
+      );
+    });
   }
   back() {
     return this.action("back");
@@ -284,22 +824,25 @@ export class WebviewPage {
   stop() {
     return this.action("stop");
   }
+  /** Close the shared logical page in all windows. */
   close() {
+    if (this.disposed)
+      return Promise.reject(new WebviewError("HANDLE_DISPOSED"));
     if (this.state === "closed") return Promise.resolve();
-    return (this.closing ??= call("close_page", {
+    return (this.shared.closing ??= call("close_page", {
       id: this.id,
       generation: this.info.generation,
     })
       .then(() => {
         apply({
-          ...this.info,
+          ...this.shared.info,
           state: "closed",
           active: null,
-          revision: this.info.revision + 1,
+          revision: this.shared.info.revision + 1,
         });
       })
       .catch((e) => {
-        this.closing = undefined;
+        this.shared.closing = undefined;
         throw e;
       }));
   }
@@ -335,6 +878,7 @@ async function attach(
     const info = await call<PageInfo>("mount_page", {
       id: page.id,
       generation: page.info.generation,
+      clientId,
       token: mount.token,
       layout: layoutFor(element, "preview"),
       replace,
@@ -373,7 +917,7 @@ export class WebviewMount {
   }
   /** @internal */
   activate() {
-    if (this.surface || this.releasing) return;
+    if (this.surface || this.releasing || this.page.disposed) return;
     if (!this.element.isConnected) {
       void this.unmount().catch((e) => report(this.page.info, e));
       return;
@@ -390,6 +934,7 @@ export class WebviewMount {
   }
   /** @internal */
   release() {
+    this.page.forget(this.unmount);
     this.pause();
     slots.delete(this.token);
     if (occupied.get(this.element) === this) occupied.delete(this.element);
@@ -399,16 +944,18 @@ export class WebviewMount {
     }
   }
   async moveTo(element: HTMLElement) {
+    if (this.page.disposed) throw new WebviewError("HANDLE_DISPOSED");
     if (!this.active) throw new WebviewError("INACTIVE_MOUNT");
     if (element === this.element) return this;
-    return attach(this.page, element, this.mode, this.token);
+    return this.page.attach(element, this.mode, this.token);
   }
   async setDisplayMode(mode: DisplayMode) {
+    if (this.page.disposed) throw new WebviewError("HANDLE_DISPOSED");
     if (!this.surface) throw new WebviewError("INACTIVE_MOUNT");
     await this.surface.force(mode === "preview");
     this.mode = mode;
   }
-  unmount() {
+  unmount = () => {
     if (!slots.has(this.token)) return Promise.resolve();
 
     return (this.releasing ??= call("unmount_page", {
@@ -421,5 +968,5 @@ export class WebviewMount {
         this.releasing = undefined;
         throw e;
       }));
-  }
+  };
 }

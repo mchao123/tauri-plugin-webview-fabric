@@ -1,6 +1,10 @@
 [default]
 description = "Manage application-wide WebView pages from trusted local windows."
 permissions = [
+  "allow-acquire-page",
+  "allow-release-page",
+  "allow-dispatch-script",
+  "allow-init-script",
   "allow-create-page",
   "allow-get-page",
   "allow-list-pages",
