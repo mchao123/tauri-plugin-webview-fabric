@@ -86,6 +86,27 @@ document.querySelector("#toggle")!.addEventListener("click", () => {
 
 自动遮挡检测使用 `IntersectionObserver`，约有 100 ms 延迟。带动画的弹窗可以在打开前调用 `await mount.setDisplayMode("preview")`，关闭后调用 `await mount.setDisplayMode("auto")`。通过 `mount.presentation` 查看当前展示状态 `native`、`preview` 或 `hidden`。
 
+### 预览后端
+
+```ts
+const mount = await page.mount(element, {
+  displayMode: "auto",
+  previewBackend: "texture",
+});
+```
+
+指定 `displayMode: "auto"` 时，无遮挡就使用原生 WebView，遮挡或裁剪时才启用预览后端。需要持续预览时使用 `displayMode: "preview"`。
+
+- `auto`（默认）优先共享纹理，接口不可用、启动失败或视频轨道结束时回退到 JPEG。
+- `texture` 强制共享纹理，失败时报告 `TEXTURE_UNAVAILABLE`，不会切换到 JPEG。
+- `jpeg` 使用原有的 JPEG 和 Canvas 路径。
+
+`mount.previewBackend` 是配置值，`moveTo()` 会保留它。`mount.activePreviewBackend` 是正在使用的 `"texture"` 或 `"jpeg"`，无活动预览时为 `null`。强制纹理时，显式请求预览的 Promise 可能拒绝。自动遮挡触发的失败通过 `WebviewFabric.on("error", handler)` 报告，预览隐藏，遮挡解除后恢复原生显示。
+
+共享纹理依赖 Windows Graphics Capture、D3D11 视频处理和 WebView2 实验性 TextureStream 接口。使用 MSVC、C++20 和带 C++/WinRT 的 Windows SDK 构建。编译时无法启用纹理时，默认策略仍可使用 JPEG。NV12 转换可能影响彩色细字。
+
+支持纹理的构建会在插件 `init()` 时检查进程环境变量 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`。只有变量未设置时才写入 `--enable-features=msWebView2TextureStream`，影响进程中随后创建的 WebView2 环境。已有自定义参数的应用需在创建第一个 WebView2 环境前自行合并此开关。
+
 ## 安装与接入
 
 在 Tauri 应用根目录安装前端和 Rust 两个包。

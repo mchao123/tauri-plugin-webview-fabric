@@ -86,6 +86,27 @@ Ordinary descendants such as loading placeholders stay behind the WebView and do
 
 Automatic detection uses `IntersectionObserver` and can take about 100 ms. For an animated dialog, call `await mount.setDisplayMode("preview")` before opening it and `await mount.setDisplayMode("auto")` after closing it. Check `mount.presentation` for `native`, `preview` or `hidden`.
 
+### Preview backends
+
+```ts
+const mount = await page.mount(element, {
+  displayMode: "auto",
+  previewBackend: "texture",
+});
+```
+
+`displayMode: "auto"` keeps the native WebView visible while unobstructed. The selected backend applies when the mount is covered or clipped. Use `displayMode: "preview"` for a persistent preview.
+
+- `auto` (default) prefers shared textures and falls back to JPEG when unavailable, on startup failure or when the video track ends.
+- `texture` requires shared textures and reports `TEXTURE_UNAVAILABLE` on failure. It never falls back to JPEG.
+- `jpeg` uses the existing JPEG and Canvas path.
+
+`mount.previewBackend` holds the configured policy across `moveTo()`. Read `mount.activePreviewBackend` for the current backend (`"texture"`, `"jpeg"` or `null` when inactive). With forced textures, explicit preview requests can reject. If automatic occlusion triggers a failure, Fabric reports it through `WebviewFabric.on("error", handler)` and hides the preview. Native display resumes when the mount is clear.
+
+Shared textures require Windows Graphics Capture, D3D11 video processing and the experimental WebView2 TextureStream API. Build with MSVC, C++20 and a Windows SDK with C++/WinRT. The default policy can still use JPEG when texture support fails to compile. NV12 conversion may affect fine colored text.
+
+In texture-enabled builds, plugin `init()` sets the process-wide `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` to `--enable-features=msWebView2TextureStream` only when unset. This affects subsequent WebView2 environments in the process. Apps with custom arguments must merge the feature switch before creating the first WebView2 environment.
+
 ## Installation
 
 From the Tauri app root, install both packages.
