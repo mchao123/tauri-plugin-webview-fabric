@@ -15,7 +15,16 @@ _Captured on Windows with WebView2. The rounded GitHub view is a child WebView. 
 - **Move a running page.** Mount the same page ID in another window to take over the existing WebView. Closing that window normally brings the page back to its previous container.
 - **Manage pages from Rust or TypeScript.** Share a process-wide page registry, navigate, observe changes and choose how long unused pages stay alive.
 
-**Platform** · Windows with WebView2, Tauri 2.13 and the Wry runtime. Uses Tauri’s `unstable` multi-WebView API.
+## Compatibility
+
+WebView Fabric currently supports **Windows desktop only**. It requires Tauri’s **Wry** runtime and the Microsoft Edge **WebView2 Runtime**. Builds targeting macOS, Linux, Android or iOS fail at compile time.
+
+| Dependency | Declared version range | Tested version |
+| --- | --- | --- |
+| Rust `tauri` | `>=2.13.0, <3.0.0` | `2.13.0` |
+| JavaScript `@tauri-apps/api` | `^2.13.0` | `2.13.0` |
+
+The plugin enables Tauri’s `unstable` feature for the multi-WebView API. When upgrading Tauri, test overlays and cross-window moves even within the 2.x series.
 
 ## Try the overlay
 

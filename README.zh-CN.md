@@ -15,7 +15,16 @@ _Windows WebView2 实拍。圆角区域是加载 GitHub 的子 WebView，浮动�
 - **跨窗口复用页面。** 在另一个窗口挂载相同 ID，即可接管正在运行的 WebView。正常关闭窗口时，页面优先回到原来的容器。
 - **用 Rust 和 TypeScript 管理同一批页面。** 通过进程内唯一 ID 查询页面、控制导航、监听变化和设置空闲回收时间。
 
-**支持平台** · Windows、WebView2、Tauri 2.13 和 Wry。依赖 Tauri 的 `unstable` 多 WebView API。
+## 兼容性
+
+WebView Fabric 目前**仅支持 Windows 桌面应用**，需要使用 Tauri 的 **Wry** 运行时，并安装 Microsoft Edge **WebView2 Runtime**。以 macOS、Linux、Android 或 iOS 为目标构建时，插件会在编译阶段报错。
+
+| 依赖 | 声明的版本范围 | 已测试版本 |
+| --- | --- | --- |
+| Rust `tauri` | `>=2.13.0, <3.0.0` | `2.13.0` |
+| 前端 `@tauri-apps/api` | `^2.13.0` | `2.13.0` |
+
+插件已启用 Tauri 的 `unstable` 特性来调用多 WebView API。即使只在 2.x 系列内升级 Tauri，也建议重新测试浮层遮挡和跨窗口迁移。
 
 ## 试试半遮挡效果
 
@@ -98,8 +107,6 @@ cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.1
 另一个窗口只需获取并挂载。
 
 ```ts
-import { WebviewFabric } from "tauri-plugin-webview-fabric";
-
 import { WebviewFabric } from "tauri-plugin-webview-fabric";
 
 const page = await WebviewFabric.get("github");
