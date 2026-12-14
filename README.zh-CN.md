@@ -1,5 +1,8 @@
 ﻿# WebView Fabric
 
+[![crates.io 版本](https://img.shields.io/crates/v/tauri-plugin-webview-fabric)](https://crates.io/crates/tauri-plugin-webview-fabric)
+[![npm 版本](https://img.shields.io/npm/v/tauri-plugin-webview-fabric)](https://www.npmjs.com/package/tauri-plugin-webview-fabric)
+
 [English](./README.md) · 简体中文
 
 把 Tauri 原生子 WebView 挂到 DOM 容器中，在网页上方显示应用自己的菜单和弹窗，还能把正在运行的页面移到另一个窗口。

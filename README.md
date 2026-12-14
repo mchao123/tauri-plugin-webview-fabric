@@ -1,5 +1,8 @@
 ﻿# WebView Fabric
 
+[![crates.io version](https://img.shields.io/crates/v/tauri-plugin-webview-fabric)](https://crates.io/crates/tauri-plugin-webview-fabric)
+[![npm version](https://img.shields.io/npm/v/tauri-plugin-webview-fabric)](https://www.npmjs.com/package/tauri-plugin-webview-fabric)
+
 English · [简体中文](./README.zh-CN.md)
 
 Mount a native Tauri child WebView in a DOM element, draw app UI over it, and move the same running page between windows.
