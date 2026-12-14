@@ -5,3 +5,4 @@
 /tests/desktop/ui/
 /tests/desktop/gen/
 /tests/desktop/target/
+.env
