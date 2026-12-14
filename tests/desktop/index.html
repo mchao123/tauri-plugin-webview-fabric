@@ -177,7 +177,7 @@
       inner.style.cssText = "position:absolute;inset:0;background:lime;z-index:9999";
       inner.innerHTML = "<span>Placeholder</span>";
       target.append(inner);
-      const mount = await page.mount(target);
+      const mount = await page.mount(target, {previewBackend:"jpeg"});
       await check("page title", () => page.title === "fabric");
       await page.navigate(url + "/history");
       await check("navigation", () => page.url.endsWith("/history") && !page.loading);

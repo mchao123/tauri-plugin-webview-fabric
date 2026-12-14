@@ -1,0 +1,105 @@
+<style>body {margin:0} #target {width:480px;height:300px;border-radius:14px}</style>
+<div id="target"></div>
+<script type="importmap">
+  { "imports": { "@tauri-apps/api/core": "./api/core.js" } }
+</script>
+<script type="module">
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const assert = (ok, label) => { if (!ok) throw Error(label); };
+  async function check(label, fn) {
+    for (let i = 0; i < 100; i++) {
+      if (fn()) return;
+      await wait(40);
+    }
+    throw Error(label);
+  }
+  if (!location.search) run().catch(e => invoke("finish", { message: String(e) + " " + e.stack }));
+  async function run() {
+    const { WebviewFabric } = await import("./index.js");
+    const target = document.querySelector("#target");
+    const page = await WebviewFabric.create({
+      id: "backend", url: "http://127.0.0.1:" + await invoke("port"),
+    });
+    const errors = [];
+    await WebviewFabric.on("error", event => errors.push(event.error?.code));
+    const mount = await page.mount(target, {displayMode:"auto", previewBackend:"texture"});
+    await page.waitForLoadState("load", {timeout:3000});
+    await check("initial native", () => mount.presentation === "native");
+    await mount.setDisplayMode("preview");
+    const video = () => target.querySelector("video");
+    const pixel = () => {
+      const ctx = document.createElement("canvas").getContext("2d", {willReadFrequently:true});
+      ctx.drawImage(video(), 0, 0, 1, 1);
+      return ctx.getImageData(0,0,1,1).data;
+    };
+    assert(mount.activePreviewBackend === "texture" && !target.querySelector("canvas"), "texture required");
+    await check("red texture", () => pixel()[0] > 180 && pixel()[2] < 80);
+    await page.eval("addEventListener('click', () => document.body.style.background='blue', {once:true})");
+    const layer = document.elementFromPoint(100,100);
+    assert(layer === video().parentElement, "preview receives input");
+    for (const type of ["pointerdown", "pointerup"]) {
+      layer.dispatchEvent(new PointerEvent(type, {
+        pointerType:"mouse", pointerId:1, isPrimary:true, button:0,
+        buttons:type === "pointerdown" ? 1 : 0, clientX:100, clientY:100,
+        bubbles:true, cancelable:true, composed:true,
+      }));
+    }
+    await check("live blue", () => pixel()[2] > 180 && pixel()[0] < 80);
+    await mount.setDisplayMode("auto");
+    await check("native restored", () => !video() && mount.presentation === "native");
+    const overlay = document.createElement("div");
+    overlay.style.cssText = "position:fixed;top:20px;left:20px;width:50px;height:50px;background:red;z-index:10";
+    document.body.append(overlay);
+    await check("occlusion", () => mount.activePreviewBackend === "texture");
+    assert(document.elementFromPoint(30,30) === overlay, "overlay covers texture");
+    assert(video().style.clipPath.includes("round"), "rounded texture");
+    const first = video();
+    const oldWidth = first.videoWidth;
+    target.style.width = "381px";
+    await check("resize", () => video() !== first && video()?.videoWidth > 0 && video().videoWidth < oldWidth);
+    assert(!first.srcObject, "old texture released");
+    target.style.display = "none";
+    await check("hide", () => !video() && mount.presentation === "hidden");
+    target.style.display = "";
+    await check("show", () => video() && mount.activePreviewBackend === "texture");
+    overlay.remove();
+    await check("uncovered", () => mount.presentation === "native" && !video());
+    const next = document.createElement("div");
+    next.style.cssText = "width:300px;height:160px";
+    document.body.append(next);
+    await mount.setDisplayMode("preview");
+    const moved = await mount.moveTo(next);
+    assert(moved.previewBackend === "texture" && moved.activePreviewBackend === "texture" && !video(), "moveTo");
+    const other = await WebviewFabric.create({id:"parallel",url:page.url});
+    const parallel = await other.mount(target, {displayMode:"preview"});
+    await check("auto prefers texture", () => parallel.activePreviewBackend === "texture");
+    await check("other page red", () => pixel()[0] > 180);
+    await moved.unmount();
+    assert(!!video() && !next.querySelector("video"), "independent streams");
+    await parallel.unmount();
+    await other.close();
+    const strict = await page.mount(target, {displayMode:"preview", previewBackend:"texture"});
+    video().srcObject.getVideoTracks()[0].dispatchEvent(new Event("ended"));
+    await check("strict stream failure", () => errors.includes("TEXTURE_UNAVAILABLE") &&
+      strict.presentation === "hidden" && !strict.activePreviewBackend && !video());
+    assert(!target.querySelector("canvas"), "strict backend cannot fall back");
+    await strict.setDisplayMode("auto");
+    await check("strict native recovery", () => strict.presentation === "native");
+    await strict.unmount();
+    const automatic = await page.mount(target, {displayMode:"preview"});
+    await check("automatic video", () => automatic.activePreviewBackend === "texture");
+    video().srcObject.getVideoTracks()[0].dispatchEvent(new Event("ended"));
+    await check("runtime JPEG fallback", () => automatic.activePreviewBackend === "jpeg" && !video() && target.querySelector("canvas"));
+    await automatic.setDisplayMode("preview");
+    assert(automatic.activePreviewBackend === "texture" && !target.querySelector("canvas"), "retry texture");
+    await automatic.unmount();
+    const jpeg = await page.mount(target, {displayMode:"preview", previewBackend:"jpeg"});
+    await check("forced JPEG", () => jpeg.activePreviewBackend === "jpeg" && target.querySelector("canvas") && !video());
+    await jpeg.unmount();
+    await page.close();
+    await mount.unmount();
+    assert(errors.length === 1 && errors[0] === "TEXTURE_UNAVAILABLE", JSON.stringify(errors));
+    await invoke("finish", {message:"PASS"});
+  }
+</script>

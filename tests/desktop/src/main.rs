@@ -1,4 +1,44 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tauri::Manager;
+
+static CAPTURES: AtomicUsize = AtomicUsize::new(0);
+
+// Observe the producer independently of the plugin's poll and draw counters.
+#[tauri::command]
+async fn observe_frames(app: tauri::AppHandle) -> Result<(), String> {
+    use webview2_com::DevToolsProtocolEventReceivedEventHandler;
+    let child = children(app.clone())
+        .pop()
+        .ok_or("missing benchmark child")?;
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
+    app.get_webview(&child)
+        .ok_or("missing view")?
+        .with_webview(move |view| {
+            let subscribe = || -> windows::core::Result<()> {
+                let handler =
+                    DevToolsProtocolEventReceivedEventHandler::create(Box::new(|_, _| {
+                        CAPTURES.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    }));
+                let mut token = 0;
+                unsafe {
+                    let core = view.controller().CoreWebView2()?;
+                    let receiver = core.GetDevToolsProtocolEventReceiver(windows::core::w!(
+                        "Page.screencastFrame"
+                    ))?;
+                    receiver.add_DevToolsProtocolEventReceived(&handler, &mut token)
+                }
+            };
+            let _ = tx.try_send(subscribe().map_err(|error| error.to_string()));
+        })
+        .map_err(|error| error.to_string())?;
+    rx.recv().await.ok_or("view closed")?
+}
+
+#[tauri::command]
+fn frame_count() -> usize {
+    CAPTURES.load(Ordering::Relaxed)
+}
 #[tauri::command]
 async fn close_second(app: tauri::AppHandle) {
     app.get_window("second").unwrap().close().unwrap();
@@ -69,7 +109,10 @@ fn custom_storage_released(app: tauri::AppHandle) -> bool {
         .is_ok()
 }
 #[tauri::command]
-fn finish(app: tauri::AppHandle, message: String) {
+fn finish(app: tauri::AppHandle, message: String, metrics: Option<String>) {
+    if let Some(metrics) = metrics {
+        println!("{metrics}");
+    }
     println!("{message}");
     app.exit(if message == "PASS" { 0 } else { 1 })
 }
@@ -122,6 +165,8 @@ fn main() {
         .plugin(tauri_plugin_webview_fabric::init())
         .invoke_handler(tauri::generate_handler![
             finish,
+            observe_frames,
+            frame_count,
             custom_storage_released,
             private_views,
             children,
