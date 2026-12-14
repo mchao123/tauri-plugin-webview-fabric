@@ -7,6 +7,8 @@ English · [简体中文](./README.zh-CN.md)
 
 Mount a native Tauri child WebView in a DOM element, draw app UI over it, and move the same running page between windows.
 
+**New in 0.3.1** — Manage cookies from Rust or TypeScript. Query one cookie by name, list or update cookies for the current URL, or clear a live profile's cookies while retaining local storage. Each operation has a separate opt-in permission.
+
 **New in 0.3.0** — Covered views now prefer GPU shared textures and fall back to JPEG automatically. Upgrade the npm package and Rust crate together. Each lookup returns an independent handle, so compare `id` and `generation` to identify the same page.
 
 ![A rounded WebView showing the Tauri repository on GitHub. Half of a panel from the parent DOM covers the WebView and half extends beyond its right edge.](./docs/github-overlay.png)
@@ -120,8 +122,8 @@ These figures count receiver-side `requestVideoFrameCallback` callbacks. Results
 From the Tauri app root, install both packages.
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.0
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.1
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3.1
 ```
 
 For local development, run `npm ci` in the plugin checkout. Use its directory as the npm dependency and a Cargo path dependency in `src-tauri/Cargo.toml`.
@@ -165,6 +167,40 @@ await WebviewFabric.create({ id: "work", url, profile: { custom: "work" } });
 - Omit `profile` or pass `"ephemeral"` for a separate InPrivate profile per native WebView (WebView2 101+). Moves and keep-alive preserve the session. Rebuilding uses a fresh profile. WebView2 manages private browsing data and can retain runtime files and profile directories. The plugin does not scan or delete them.
 - `"main"` shares same-origin cookies and local storage with the configured `main` window, falling back to the first configured window. It must exist at native startup.
 - `{ custom: "work" }` persists under `webview-fabric/profile-work` in the app local data directory. Identical names share data. Use 1 to 64 ASCII letters, digits, underscores or hyphens. Names are case-sensitive.
+
+**Manage cookies**
+
+```ts
+const key = { name: "theme", path: "/" };
+await page.setCookie({ ...key, value: "dark", sameSite: "lax" });
+const theme = await page.getCookie(key);
+await page.deleteCookie(key);
+```
+
+Use `page.getCookie("theme")` for name lookup or pass a key with optional domain and path filters. The longest matching path wins. Missing or HttpOnly cookies return `null` (Rust `None`). WebView2 still fetches cookies for the current URL. Rust sends only one match across IPC. Native reads time out after 10 seconds with `COOKIE_QUERY_TIMEOUT`.
+
+Rust's `Fabric` uses Tauri's native WebView2 cookie APIs. TypeScript calls Rust through IPC without executing page scripts. Grant trusted hosts only the permissions needed from `webview-fabric:allow-list-cookies`, `webview-fabric:allow-get-cookie`, `webview-fabric:allow-set-cookie`, `webview-fabric:allow-delete-cookie`. Each is disabled by default.
+
+A committed HTTP(S) document is required. Listing returns non-HttpOnly cookies matching its URL. Writes and deletions target the current host and a matching path (default `/`). HTTPS defaults to `secure` and SameSite defaults to `lax`. Omit `expires` for a session cookie or pass Unix milliseconds with native second precision. TypeScript accepts `{ documentId }` to pin the document.
+
+```rust
+use tauri_plugin_webview_fabric::{CookieKey, PageCookie};
+
+let info = fabric.get("work").await?;
+let id = &info.options.id;
+if let Some(doc) = info.document.document_id.as_deref() {
+    let key = CookieKey { name: "theme".into(), domain: None, path: None };
+    let cookie = PageCookie {
+        key: key.clone(), value: "dark".into(),
+        expires: None, secure: None, same_site: None,
+    };
+    fabric.set_cookie(id, info.generation, doc, cookie).await?;
+    let theme = fabric.get_cookie(id, info.generation, doc, key.clone()).await?;
+    fabric.delete_cookie(id, info.generation, doc, key).await?;
+}
+```
+
+Grant `webview-fabric:allow-clear-profile-cookies` separately to a trusted host for `await page.clearProfileCookies()` (Rust `fabric.clear_profile_cookies(&info.options.id, info.generation).await?`). This requires a live WebView and clears **all sites' cookies**, including HttpOnly, across the entire profile. A shared main window can be signed out too. Local storage remains intact.
 
 **Clear custom profile data**
 

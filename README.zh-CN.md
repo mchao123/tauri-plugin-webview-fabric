@@ -7,6 +7,8 @@
 
 把 Tauri 原生子 WebView 挂到 DOM 容器中，在网页上方显示应用自己的菜单和弹窗，还能把正在运行的页面移到另一个窗口。
 
+**0.3.1 新版** 支持通过 Rust 或 TypeScript 按名称查询 Cookie，列出、写入或删除当前 URL 的 Cookie，也可以清空已打开配置的 Cookie 并保留本地存储。每项操作均需单独授权。
+
 **0.3.0 新版** 默认在遮挡时优先使用 GPU 共享纹理，不支持时自动回退到 JPEG。升级时请同时更新 npm 和 Rust 包。每次获取页面都会返回独立句柄，比较页面身份请使用 `id` 和 `generation`。
 
 ![圆角 WebView 显示 GitHub 上的 Tauri 仓库，外层 DOM 面板一半覆盖网页，另一半伸出右边界。](./docs/github-overlay.png)
@@ -120,8 +122,8 @@ const mount = await page.mount(element, {
 在 Tauri 应用根目录安装前端和 Rust 两个包。
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.0
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.1
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3.1
 ```
 
 本地开发时，先在插件目录执行 `npm ci`，再用本地目录安装 npm 依赖，并在 `src-tauri/Cargo.toml` 中通过 `path` 引用插件。
@@ -170,6 +172,42 @@ await WebviewFabric.create({ id: "work", url, profile: { custom: "work" } });
 - 省略或传 `"ephemeral"` 时，每个原生 WebView 使用独立 InPrivate 配置。移动和保活期间保留会话，销毁后重建使用新配置。需要 WebView2 101+。浏览数据由内核管理，插件不扫描或删除一次性目录。WebView2 仍可能保留运行文件和配置目录。
 - `"main"` 共享主窗口的同源 Cookie 和本地存储。优先选择配置中标签为 `main` 的窗口，否则使用配置中的首个窗口。首次启动原生实例时该窗口必须存在。
 - `{ custom: "work" }` 持久化到应用本地数据目录下的 `webview-fabric/profile-work`。同名共享，不同目录隔离。名称限 1–64 个英文字母、数字、下划线或连字符，区分大小写。
+
+**管理 Cookie**
+
+```ts
+const key = { name: "theme", path: "/" };
+await page.setCookie({ ...key, value: "dark", sameSite: "lax" });
+const theme = await page.getCookie(key);
+await page.deleteCookie(key);
+```
+
+使用 `page.getCookie("theme")` 按名称查询，也可传入包含域名和路径的对象精确筛选。同名时优先返回匹配路径最长的可见项，找不到或只有 HttpOnly 项时返回 `null`（Rust 返回 `None`）。WebView2 仍会获取当前 URL 匹配的 Cookie，Rust 仅通过 IPC 返回一条结果。原生读取等待超过 10 秒会返回 `COOKIE_QUERY_TIMEOUT`。
+
+Rust 的 `Fabric` 直接使用 Tauri 的 WebView2 原生 Cookie 接口，TS 通过 IPC 调用，无需执行页面脚本。以下权限均默认关闭，请按需授予可信宿主。
+
+`webview-fabric:allow-list-cookies`, `webview-fabric:allow-get-cookie`, `webview-fabric:allow-set-cookie`, `webview-fabric:allow-delete-cookie`
+
+页面需有已提交的 HTTP(S) 文档。查询返回匹配当前 URL 的非 HttpOnly Cookie。写入和删除限定当前主机和匹配当前 URL 的路径，默认路径为 `/`。HTTPS 默认启用 `secure`，`sameSite` 默认 `lax`。省略 `expires` 创建会话 Cookie，持久化时传 Unix 毫秒时间戳，原生精度为秒。TS 可传 `{ documentId }` 指定目标文档。
+
+```rust
+use tauri_plugin_webview_fabric::{CookieKey, PageCookie};
+
+let info = fabric.get("work").await?;
+let id = &info.options.id;
+if let Some(doc) = info.document.document_id.as_deref() {
+    let key = CookieKey { name: "theme".into(), domain: None, path: None };
+    let cookie = PageCookie {
+        key: key.clone(), value: "dark".into(),
+        expires: None, secure: None, same_site: None,
+    };
+    fabric.set_cookie(id, info.generation, doc, cookie).await?;
+    let theme = fabric.get_cookie(id, info.generation, doc, key.clone()).await?;
+    fabric.delete_cookie(id, info.generation, doc, key).await?;
+}
+```
+
+为可信宿主单独授权 `webview-fabric:allow-clear-profile-cookies` 后，可调用 `await page.clearProfileCookies()`，Rust 端对应 `fabric.clear_profile_cookies(&info.options.id, info.generation).await?`。此操作要求原生 WebView 已创建，会清除该配置下**所有站点的 Cookie**，包括 HttpOnly，保留 localStorage。使用 `main` 时主窗口也可能退出登录。
 
 **清理自定义用户数据**
 

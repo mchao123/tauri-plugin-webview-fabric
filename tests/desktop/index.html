@@ -318,6 +318,25 @@
       await f.clearCustomProfile("test");
       const saved = await probe("saved", custom, "empty");
       const live = await saved.mount(target);
+      const key = { name: "fabric-theme", path: "/" };
+      const theme = () => saved.getCookie(key.name);
+      await expectCode(saved.listCookies({ documentId: "stale" }), "DOCUMENT_CHANGED");
+      await expectCode(saved.setCookie({ ...key, domain: "other.invalid", value: "x" }), "INVALID_COOKIE");
+      await saved.setCookie({ ...key, value: "dark" });
+      const session = await theme();
+      assert((await saved.getCookie(key))?.value === "dark", "exact cookie lookup");
+      assert((await saved.listCookies()).some(c => c.name === key.name), "cookie list");
+      assert(session?.value === "dark" && session.expires === null, "session cookie");
+      await saved.setCookie({ ...key, value: "light", expires: Date.now() + 60000 });
+      const updated = await theme();
+      assert(updated?.value === "light" && updated.expires > Date.now(), "cookie update");
+      await saved.deleteCookie(updated);
+      assert((await theme()) === null, "cookie deletion");
+      await saved.setCookie({ ...key, value: "dark" });
+      await saved.clearProfileCookies();
+      assert(!(await theme()), "profile cookies cleared");
+      assert(await saved.evaluate(() => localStorage.getItem("fabric-test"), []) === "child",
+        "cookie clear preserved local storage");
       await f.clearCustomProfile("test");
       assert(live.active, "clear detached live page");
       await saved.navigate("/probe.html?cleared");

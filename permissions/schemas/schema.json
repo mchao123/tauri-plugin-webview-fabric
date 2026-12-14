@@ -343,6 +343,18 @@
           "markdownDescription": "Denies the clear_custom_profile command without any pre-configured scope."
         },
         {
+          "description": "Enables the clear_profile_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clear-profile-cookies",
+          "markdownDescription": "Enables the clear_profile_cookies command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clear_profile_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clear-profile-cookies",
+          "markdownDescription": "Denies the clear_profile_cookies command without any pre-configured scope."
+        },
+        {
           "description": "Enables the close_page command without any pre-configured scope.",
           "type": "string",
           "const": "allow-close-page",
@@ -365,6 +377,18 @@
           "type": "string",
           "const": "deny-create-page",
           "markdownDescription": "Denies the create_page command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the delete_cookie command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-delete-cookie",
+          "markdownDescription": "Enables the delete_cookie command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the delete_cookie command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-delete-cookie",
+          "markdownDescription": "Denies the delete_cookie command without any pre-configured scope."
         },
         {
           "description": "Enables the dispatch_script command without any pre-configured scope.",
@@ -403,6 +427,18 @@
           "markdownDescription": "Denies the forward_mouse command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_cookie command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-cookie",
+          "markdownDescription": "Enables the get_cookie command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_cookie command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-cookie",
+          "markdownDescription": "Denies the get_cookie command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_page command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-page",
@@ -425,6 +461,18 @@
           "type": "string",
           "const": "deny-init-script",
           "markdownDescription": "Denies the init_script command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-cookies",
+          "markdownDescription": "Enables the list_cookies command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-cookies",
+          "markdownDescription": "Denies the list_cookies command without any pre-configured scope."
         },
         {
           "description": "Enables the list_pages command without any pre-configured scope.",
@@ -485,6 +533,18 @@
           "type": "string",
           "const": "deny-resolve-hook",
           "markdownDescription": "Denies the resolve_hook command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_cookie command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-cookie",
+          "markdownDescription": "Enables the set_cookie command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_cookie command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-cookie",
+          "markdownDescription": "Denies the set_cookie command without any pre-configured scope."
         },
         {
           "description": "Enables the set_hooks command without any pre-configured scope.",

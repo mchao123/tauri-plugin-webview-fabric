@@ -37,6 +37,18 @@ export interface WaitOptions {
 export interface DocumentOptions extends WaitOptions {
   documentId?: string;
 }
+export type CookieKey = {
+  name: string;
+  domain?: string | null;
+  path?: string;
+};
+export type PageCookie = CookieKey & {
+  value: string;
+  /** Unix milliseconds. Omit or pass null for a session cookie. */
+  expires?: number | null;
+  secure?: boolean;
+  sameSite?: "strict" | "lax" | "none";
+};
 export interface NavigationResult {
   navigationId: string;
   documentId: string;
@@ -778,6 +790,38 @@ export class WebviewPage {
       { evaluate: { source: Function.prototype.toString.call(fn), args } },
       options,
     )) as R;
+  }
+  private cookieTarget(documentId = this.documentId) {
+    this.check();
+    if (!documentId) throw new WebviewError("NATIVE_UNAVAILABLE");
+    return { id: this.id, generation: this.generation, documentId };
+  }
+  /** Native cookies matching the current document, excluding HttpOnly. */
+  async listCookies(options: { documentId?: string } = {}) {
+    return call<PageCookie[]>("list_cookies", this.cookieTarget(options.documentId));
+  }
+  /** Return the longest matching visible path, or null if absent. */
+  async getCookie(key: string | CookieKey, options: { documentId?: string } = {}) {
+    const { name, domain, path }: CookieKey = typeof key === "string" ? { name: key } : key;
+    return call<PageCookie | null>("get_cookie", {
+      ...this.cookieTarget(options.documentId),
+      key: { name, domain, path },
+    });
+  }
+  async setCookie(cookie: PageCookie, options: { documentId?: string } = {}) {
+    return call("set_cookie", { ...this.cookieTarget(options.documentId), cookie });
+  }
+  async deleteCookie(key: CookieKey, options: { documentId?: string } = {}) {
+    const { name, domain, path } = key;
+    return call("delete_cookie", {
+      ...this.cookieTarget(options.documentId),
+      key: { name, domain, path },
+    });
+  }
+  /** Clear all sites' cookies in the live profile, including shared windows. */
+  async clearProfileCookies(): Promise<void> {
+    this.check();
+    await call("clear_profile_cookies", this.identity);
   }
   async eval(source: string, options: DocumentOptions = {}) {
     await this.execute({ eval: source }, options);

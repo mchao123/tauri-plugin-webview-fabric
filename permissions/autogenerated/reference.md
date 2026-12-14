@@ -139,6 +139,32 @@ Denies the clear_custom_profile command without any pre-configured scope.
 <tr>
 <td>
 
+`webview-fabric:allow-clear-profile-cookies`
+
+</td>
+<td>
+
+Enables the clear_profile_cookies command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-clear-profile-cookies`
+
+</td>
+<td>
+
+Denies the clear_profile_cookies command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `webview-fabric:allow-close-page`
 
 </td>
@@ -184,6 +210,32 @@ Enables the create_page command without any pre-configured scope.
 <td>
 
 Denies the create_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-delete-cookie`
+
+</td>
+<td>
+
+Enables the delete_cookie command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-delete-cookie`
+
+</td>
+<td>
+
+Denies the delete_cookie command without any pre-configured scope.
 
 </td>
 </tr>
@@ -269,6 +321,32 @@ Denies the forward_mouse command without any pre-configured scope.
 <tr>
 <td>
 
+`webview-fabric:allow-get-cookie`
+
+</td>
+<td>
+
+Enables the get_cookie command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-get-cookie`
+
+</td>
+<td>
+
+Denies the get_cookie command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `webview-fabric:allow-get-page`
 
 </td>
@@ -314,6 +392,32 @@ Enables the init_script command without any pre-configured scope.
 <td>
 
 Denies the init_script command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-list-cookies`
+
+</td>
+<td>
+
+Enables the list_cookies command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-list-cookies`
+
+</td>
+<td>
+
+Denies the list_cookies command without any pre-configured scope.
 
 </td>
 </tr>
@@ -444,6 +548,32 @@ Enables the resolve_hook command without any pre-configured scope.
 <td>
 
 Denies the resolve_hook command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-set-cookie`
+
+</td>
+<td>
+
+Enables the set_cookie command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-set-cookie`
+
+</td>
+<td>
+
+Denies the set_cookie command without any pre-configured scope.
 
 </td>
 </tr>

@@ -1,7 +1,10 @@
 mod automation;
+mod cookies;
 use crate::surface::{Layout, Presentation, close_child};
 use automation::*;
 pub use automation::{DocumentState, FramePolicy, InitScript, ScriptTiming};
+use cookies::*;
+pub use cookies::{CookieKey, CookieSameSite, PageCookie};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -178,10 +181,17 @@ fn profile_lock(root: &std::path::Path, name: &str, exclusive: bool) -> Result<s
     Ok(file)
 }
 
-async fn clear_live_profile(view: &Webview) -> Result<()> {
+enum ProfileData {
+    All,
+    Cookies,
+}
+
+async fn clear_live_profile(view: &Webview, data: ProfileData) -> Result<()> {
     use webview2_com::{
         ClearBrowsingDataCompletedHandler,
-        Microsoft::Web::WebView2::Win32::{ICoreWebView2_13, ICoreWebView2Profile2},
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, ICoreWebView2_13, ICoreWebView2Profile2,
+        },
     };
     use windows::core::Interface;
     let (tx, rx) = oneshot::channel();
@@ -195,13 +205,18 @@ async fn clear_live_profile(view: &Webview) -> Result<()> {
             Ok(())
         }));
         let start = (|| unsafe {
-            platform
+            let profile = platform
                 .controller()
                 .CoreWebView2()?
                 .cast::<ICoreWebView2_13>()?
                 .Profile()?
-                .cast::<ICoreWebView2Profile2>()?
-                .ClearBrowsingDataAll(&done)
+                .cast::<ICoreWebView2Profile2>()?;
+            match data {
+                ProfileData::All => profile.ClearBrowsingDataAll(&done),
+                ProfileData::Cookies => {
+                    profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, &done)
+                }
+            }
         })();
         if let Err(e) = start
             && let Some(tx) = tx.borrow_mut().take()
@@ -687,6 +702,15 @@ impl Fabric {
         self.event("closed", &p.info, json!({}));
         Ok(())
     }
+    /// Clear cookies across all sites sharing this live page's profile, including main if shared.
+    pub async fn clear_profile_cookies(&self, id: &str, generation: u64) -> Result<()> {
+        let entry = self.find(id)?;
+        let page = entry.lock().await;
+        page.check(generation)?;
+        let view = page.view(&self.0).ok_or(err("NATIVE_UNAVAILABLE"))?;
+        clear_live_profile(&view, ProfileData::Cookies).await
+    }
+
     /// Clear a live custom profile in place, or remove its directory when closed.
     pub async fn clear_custom_profile(&self, name: &str) -> Result<()> {
         let profile = UserProfile::Custom(name.to_owned());
@@ -705,7 +729,7 @@ impl Fabric {
             if page.info.generation == info.generation
                 && let Some(view) = page.view(&self.0)
             {
-                return clear_live_profile(&view).await;
+                return clear_live_profile(&view, ProfileData::All).await;
             }
         }
         let app = self.0.clone();
@@ -822,6 +846,11 @@ async fn get_page(app: AppHandle, id: String) -> Result<PageInfo> {
 async fn list_pages(app: AppHandle) -> Vec<PageInfo> {
     Fabric(app).list().await
 }
+#[tauri::command]
+async fn clear_profile_cookies(app: AppHandle, id: String, generation: u64) -> Result<()> {
+    Fabric(app).clear_profile_cookies(&id, generation).await
+}
+
 #[tauri::command]
 async fn clear_custom_profile(app: AppHandle, name: String) -> Result<()> {
     Fabric(app).clear_custom_profile(&name).await
@@ -1727,6 +1756,11 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             list_pages,
             close_page,
             clear_custom_profile,
+            clear_profile_cookies,
+            list_cookies,
+            get_cookie,
+            set_cookie,
+            delete_cookie,
             mount_page,
             unmount_page,
             apply_presentation,
