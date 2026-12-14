@@ -319,6 +319,18 @@
           "markdownDescription": "Denies the capture_frame command without any pre-configured scope."
         },
         {
+          "description": "Enables the clear_custom_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clear-custom-profile",
+          "markdownDescription": "Enables the clear_custom_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clear_custom_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clear-custom-profile",
+          "markdownDescription": "Denies the clear_custom_profile command without any pre-configured scope."
+        },
+        {
           "description": "Enables the close_page command without any pre-configured scope.",
           "type": "string",
           "const": "allow-close-page",

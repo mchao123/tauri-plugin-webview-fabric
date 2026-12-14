@@ -13,9 +13,16 @@ export type PageState =
   | "closed"
   | "crashed";
 export type DisplayMode = "auto" | "preview";
+export type UserProfile =
+  | "ephemeral"
+  | "main"
+  | { custom: string };
+
 export interface PageOptions {
   id: string;
   url: string;
+  /** Defaults to an isolated session per native WebView. */
+  profile?: UserProfile;
   keepAlive?: boolean | number;
 }
 export interface PageInfo extends Required<PageOptions> {
@@ -208,6 +215,10 @@ export const WebviewFabric = {
   async list() {
     await connect();
     return (await call<PageInfo[]>("list_pages")).map(handle);
+  },
+  /** Clear browsing data for all pages sharing a custom profile, including open pages. */
+  async clearCustomProfile(name: string) {
+    return call("clear_custom_profile", { name });
   },
   async close(id: string) {
     return (await WebviewFabric.get(id)).close();

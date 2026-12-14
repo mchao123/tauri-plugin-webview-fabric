@@ -89,8 +89,8 @@ document.querySelector("#toggle")!.addEventListener("click", () => {
 在 Tauri 应用根目录安装前端和 Rust 两个包。
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.1.0
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.1
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.2.0
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.2
 ```
 
 本地开发时，先在插件目录执行 `npm ci`，再用本地目录安装 npm 依赖，并在 `src-tauri/Cargo.toml` 中通过 `path` 引用插件。
@@ -123,9 +123,32 @@ const mount = await page.mount(document.querySelector<HTMLElement>("#reader")!);
 
 ## 创建、回收和导航
 
-`create` 严格创建，重复 ID 抛出 `DUPLICATE_ID`。`getOrCreate` 并发去重，按初始 URL 和 keepAlive 校验配置，冲突返回 `CONFIG_CONFLICT`。`get(id)`、`has(id)`、`list()`、`close(id)` 用于查询和管理。
+`create` 严格创建，重复 ID 抛出 `DUPLICATE_ID`。`getOrCreate` 并发去重，按初始 URL、`profile` 和 `keepAlive` 校验配置，冲突返回 `CONFIG_CONFLICT`。`get(id)`、`has(id)`、`list()`、`close(id)` 用于查询和管理。
 
 创建时只登记逻辑页面，首次挂载才启动原生 WebView。接受 HTTP(S) 和以 `/` 开头的本地应用路径（如 `/settings.html`），拒绝弹出新窗口。应用负责限制可访问的网址。
+
+在 `create` 或 `getOrCreate` 时选择用户配置。升级后如需继续共享主窗口登录状态，请显式传入 `profile: "main"`。
+
+```ts
+const url = "https://example.com";
+await WebviewFabric.create({ id: "guest", url }); // ephemeral
+await WebviewFabric.create({ id: "shared", url, profile: "main" });
+await WebviewFabric.create({ id: "work", url, profile: { custom: "work" } });
+```
+
+- 省略或传 `"ephemeral"` 时，每个原生 WebView 使用独立 InPrivate 配置。移动和保活期间保留会话，销毁后重建使用新配置。需要 WebView2 101+。浏览数据由内核管理，插件不扫描或删除一次性目录。WebView2 仍可能保留运行文件和配置目录。
+- `"main"` 共享主窗口的同源 Cookie 和本地存储。优先选择配置中标签为 `main` 的窗口，否则使用配置中的首个窗口。首次挂载时该窗口必须存在。
+- `{ custom: "work" }` 持久化到应用本地数据目录下的 `webview-fabric/profile-work`。同名共享，不同目录隔离。名称限 1–64 个英文字母、数字、下划线或连字符，区分大小写。
+
+**清理自定义用户数据**
+
+为可信窗口的 capability 单独添加 `webview-fabric:allow-clear-custom-profile`，然后调用以下方法。Rust 端可调用 `Fabric::new(app).clear_custom_profile("work").await?`。
+
+```ts
+await WebviewFabric.clearCustomProfile("work");
+```
+
+打开时通过 WebView2 清除所有共享该配置的页面的浏览数据，等待内核完成，保持页面挂载。页面内存中的登录界面可能需要刷新，运行中的脚本也可能再次写入数据。关闭后调用会删除该自定义数据目录，目录不存在时直接成功。其他进程独占时可能返回 `PROFILE_IN_USE`。此方法只接受自定义名称，不会清理主窗口或一次性会话。
 
 | keepAlive    | 无挂载时的行为                                                       |
 | ------------ | -------------------------------------------------------------------- |
@@ -148,6 +171,7 @@ async fn register(app: &tauri::AppHandle) -> Result<(), FabricError> {
         id: "github".into(),
         url: "https://github.com/tauri-apps/tauri".into(),
         keep_alive: KeepAlive::default(),
+        profile: Default::default(),
     }).await?;
     Ok(())
 }

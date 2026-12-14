@@ -1,0 +1,6 @@
+<script>
+  const previous = localStorage.getItem("fabric-test");
+  if (previous === "child") localStorage.removeItem("fabric-test");
+  else localStorage.setItem("fabric-test", "child");
+  document.title = (location.search === "?cleared" ? "cleared-" : "") + (previous ?? "empty");
+</script>

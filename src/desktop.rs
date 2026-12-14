@@ -69,6 +69,156 @@ impl KeepAlive {
         }
     }
 }
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UserProfile {
+    #[default]
+    Ephemeral,
+    Main,
+    Custom(String),
+}
+
+impl UserProfile {
+    fn validate(&self) -> Result<()> {
+        if let Self::Custom(name) = self
+            && (name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        {
+            return Err(err("INVALID_PROFILE"));
+        }
+        Ok(())
+    }
+}
+
+// Escape capitals so case-insensitive Windows filesystems keep distinct accounts apart.
+fn profile_folder(name: &str) -> String {
+    let mut folder = String::from("profile-");
+    for c in name.chars() {
+        if c.is_ascii_uppercase() {
+            folder.push('~');
+        }
+        folder.push(c);
+    }
+    folder
+}
+
+fn supports_profiles() -> bool {
+    use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut version = windows::core::PWSTR::null();
+        if unsafe {
+            GetAvailableCoreWebView2BrowserVersionString(
+                windows::core::PCWSTR::null(),
+                &mut version,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let version = webview2_com::CoTaskMemPWSTR::from(version).to_string();
+        version
+            .split('.')
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|major| major >= 101)
+    })
+}
+
+fn profile_root(app: &AppHandle) -> Result<std::path::PathBuf> {
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(native)?
+        .join("webview-fabric");
+    std::fs::create_dir_all(&root).map_err(native)?;
+    check_directory(&root)?;
+    Ok(root)
+}
+
+fn check_directory(path: &std::path::Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 => {
+            Err(err("INVALID_PROFILE"))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(native(e)),
+    }
+}
+
+// The lock stays outside the WebView2 directory so cleanup can hold it throughout deletion.
+fn profile_lock(root: &std::path::Path, name: &str, exclusive: bool) -> Result<std::fs::File> {
+    let path = root.join(profile_folder(name));
+    check_directory(&path)?;
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))
+        .map_err(native)?;
+    let result = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    result.map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => err("PROFILE_IN_USE"),
+        std::fs::TryLockError::Error(e) => native(e),
+    })?;
+    Ok(file)
+}
+
+async fn clear_live_profile(view: &Webview) -> Result<()> {
+    use webview2_com::{
+        ClearBrowsingDataCompletedHandler,
+        Microsoft::Web::WebView2::Win32::{ICoreWebView2_13, ICoreWebView2Profile2},
+    };
+    use windows::core::Interface;
+    let (tx, rx) = oneshot::channel();
+    view.with_webview(move |platform| {
+        let tx = std::rc::Rc::new(std::cell::RefCell::new(Some(tx)));
+        let completion = tx.clone();
+        let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |status| {
+            if let Some(tx) = completion.borrow_mut().take() {
+                let _ = tx.send(status.map_err(native));
+            }
+            Ok(())
+        }));
+        let start = (|| unsafe {
+            platform
+                .controller()
+                .CoreWebView2()?
+                .cast::<ICoreWebView2_13>()?
+                .Profile()?
+                .cast::<ICoreWebView2Profile2>()?
+                .ClearBrowsingDataAll(&done)
+        })();
+        if let Err(e) = start
+            && let Some(tx) = tx.borrow_mut().take()
+        {
+            let _ = tx.send(Err(native(e)));
+        }
+    })
+    .map_err(native)?;
+    tokio::time::timeout(Duration::from_secs(60), rx)
+        .await
+        .map_err(|_| err("PROFILE_CLEAR_TIMEOUT"))?
+        .map_err(native)?
+}
+
+struct MainProfile {
+    directory: std::path::PathBuf,
+    identifier: Option<[u8; 16]>,
+    private: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageOptions {
@@ -76,6 +226,8 @@ pub struct PageOptions {
     pub url: String,
     #[serde(default)]
     pub keep_alive: KeepAlive,
+    #[serde(default)]
+    pub profile: UserProfile,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,6 +253,7 @@ struct Slot {
 struct Page {
     info: PageInfo,
     label: Option<String>,
+    profile_lock: Option<std::fs::File>,
     history: Vec<Slot>,
     idle: u64,
     timer: Option<oneshot::Sender<()>>,
@@ -194,6 +347,7 @@ impl Fabric {
         if options.id.trim().is_empty() || options.id.len() > 256 {
             return Err(err("INVALID_ID"));
         }
+        options.profile.validate()?;
         page_url(&options.url)?;
         {
             let reg = self.reg();
@@ -225,6 +379,7 @@ impl Fabric {
                     info: info.clone(),
                     history: vec![],
                     label: None,
+                    profile_lock: None,
                     idle: serial(),
                     timer: None,
                 };
@@ -348,6 +503,7 @@ impl Fabric {
         }
         p.info.revision = serial();
         p.info.state = "closed";
+        p.profile_lock = None;
         p.info.active = None;
         p.timer = None;
         p.idle = 0;
@@ -364,6 +520,57 @@ impl Fabric {
         self.event("closed", &p.info, json!({}));
         Ok(())
     }
+    /// Clear a live custom profile in place, or remove its directory when closed.
+    pub async fn clear_custom_profile(&self, name: &str) -> Result<()> {
+        let profile = UserProfile::Custom(name.to_owned());
+        profile.validate()?;
+        for info in self.list().await {
+            if info.options.profile != profile {
+                continue;
+            }
+            let Ok(entry) = self.find(&info.options.id) else {
+                continue;
+            };
+            // Allow pending layout updates to finish, but bound waits inside lifecycle hooks.
+            let page = tokio::time::timeout(Duration::from_secs(2), entry.lock())
+                .await
+                .map_err(|_| err("OPERATION_IN_PROGRESS"))?;
+            if page.info.generation == info.generation
+                && let Some(view) = page.view(&self.0)
+            {
+                return clear_live_profile(&view).await;
+            }
+        }
+        let app = self.0.clone();
+        let name = name.to_owned();
+        tauri::async_runtime::spawn_blocking(move || {
+            let root = profile_root(&app)?;
+            let _lock = profile_lock(&root, &name, true)?;
+            let path = root.join(profile_folder(&name));
+            // Wait for WebView2 to release open handles before touching any files.
+            let pending = path.with_extension("deleting");
+            check_directory(&pending)?;
+            if pending.try_exists().map_err(native)? {
+                std::fs::remove_dir_all(&pending).map_err(native)?;
+            }
+            if !path.try_exists().map_err(native)? {
+                return Ok(());
+            }
+            for attempt in 0..=50 {
+                match std::fs::rename(&path, &pending) {
+                    Ok(()) => return std::fs::remove_dir_all(&pending).map_err(native),
+                    Err(e) if attempt < 50 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                        std::thread::sleep(Duration::from_millis(100))
+                    }
+                    Err(e) => return Err(native(e)),
+                }
+            }
+            Err(err("PROFILE_IN_USE"))
+        })
+        .await
+        .map_err(native)?
+    }
+
     pub async fn close(&self, id: &str) -> Result<()> {
         let info = self.get(id).await?;
         self.close_generation(id, info.generation).await
@@ -438,6 +645,10 @@ async fn list_pages(app: AppHandle) -> Vec<PageInfo> {
     Fabric(app).list().await
 }
 #[tauri::command]
+async fn clear_custom_profile(app: AppHandle, name: String) -> Result<()> {
+    Fabric(app).clear_custom_profile(&name).await
+}
+#[tauri::command]
 async fn close_page(app: AppHandle, id: String, generation: u64) -> Result<()> {
     Fabric(app).close_generation(&id, generation).await
 }
@@ -462,39 +673,119 @@ impl Fabric {
             f.event(kind, &p.info, json!({"value":value}));
         });
     }
-    fn build(&self, p: &Page, window: &tauri::Window) -> Result<Webview> {
+    async fn main_profile(&self) -> Result<MainProfile> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_13, ICoreWebView2Environment7,
+        };
+        use windows::core::Interface;
+        let windows = &self.0.config().app.windows;
+        let label = windows
+            .iter()
+            .find(|w| w.label == "main")
+            .or_else(|| windows.first())
+            .map_or("main", |w| w.label.as_str());
+        let main = self.0.get_webview(label).ok_or(err("MAIN_UNAVAILABLE"))?;
+        let (tx, rx) = oneshot::channel();
+        main.with_webview(move |platform| {
+            let directory = (|| unsafe {
+                let env = platform
+                    .environment()
+                    .cast::<ICoreWebView2Environment7>()
+                    .map_err(native)?;
+                let mut path = windows::core::PWSTR::null();
+                env.UserDataFolder(&mut path).map_err(native)?;
+                let directory = webview2_com::CoTaskMemPWSTR::from(path).to_string().into();
+                let core = platform.controller().CoreWebView2().map_err(native)?;
+                let profile = core
+                    .cast::<ICoreWebView2_13>()
+                    .map_err(native)?
+                    .Profile()
+                    .map_err(native)?;
+                let mut private = windows::core::BOOL::default();
+                profile
+                    .IsInPrivateModeEnabled(&mut private)
+                    .map_err(native)?;
+                let mut name = windows::core::PWSTR::null();
+                profile.ProfileName(&mut name).map_err(native)?;
+                let name = webview2_com::CoTaskMemPWSTR::from(name).to_string();
+                // Tauri encodes a Windows profile identifier as 32 hex digits.
+                let identifier = if name.len() == 32 {
+                    Some(
+                        u128::from_str_radix(&name, 16)
+                            .map_err(native)?
+                            .to_be_bytes(),
+                    )
+                } else {
+                    None
+                };
+                Ok(MainProfile {
+                    directory,
+                    identifier,
+                    private: private.as_bool(),
+                })
+            })();
+            let _ = tx.send(directory);
+        })
+        .map_err(native)?;
+        rx.await.map_err(native)?
+    }
+
+    async fn build(&self, p: &Page, window: &tauri::Window) -> Result<Webview> {
         let label = format!("wf-{}", serial());
         let id = p.info.options.id.clone();
         let title_id = id.clone();
-        let builder = WebviewBuilder::new(&label, page_url(&p.info.current_url)?)
-            .focused(false)
-            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-            .on_document_title_changed(move |w, title| {
-                Self::new(w.app_handle()).update(
-                    title_id.clone(),
-                    w.label().into(),
-                    "title",
-                    json!(title),
-                )
-            })
-            .on_page_load(move |w, payload| {
-                let f = Self::new(w.app_handle());
-                f.update(
-                    id.clone(),
-                    w.label().into(),
-                    "url",
-                    json!(payload.url().as_str()),
-                );
-                f.update(
-                    id.clone(),
-                    w.label().into(),
-                    "loading",
-                    json!(matches!(
-                        payload.event(),
-                        tauri::webview::PageLoadEvent::Started
-                    )),
-                );
-            });
+        let builder = WebviewBuilder::new(&label, page_url(&p.info.current_url)?);
+        let builder = match &p.info.options.profile {
+            UserProfile::Ephemeral => {
+                if !supports_profiles() {
+                    return Err(err("UNSUPPORTED_PRIVATE_PROFILE"));
+                }
+                let mut id = [0; 16];
+                getrandom::fill(&mut id).map_err(native)?;
+                builder.profile_identifier(id).incognito(true)
+            }
+            UserProfile::Main => {
+                let profile = self.main_profile().await?;
+                let builder = builder
+                    .data_directory(profile.directory)
+                    .incognito(profile.private);
+                match profile.identifier {
+                    Some(id) => builder.profile_identifier(id),
+                    None => builder,
+                }
+            }
+            UserProfile::Custom(name) => {
+                builder.data_directory(profile_root(&self.0)?.join(profile_folder(name)))
+            }
+        }
+        .focused(false)
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .on_document_title_changed(move |w, title| {
+            Self::new(w.app_handle()).update(
+                title_id.clone(),
+                w.label().into(),
+                "title",
+                json!(title),
+            )
+        })
+        .on_page_load(move |w, payload| {
+            let f = Self::new(w.app_handle());
+            f.update(
+                id.clone(),
+                w.label().into(),
+                "url",
+                json!(payload.url().as_str()),
+            );
+            f.update(
+                id.clone(),
+                w.label().into(),
+                "loading",
+                json!(matches!(
+                    payload.event(),
+                    tauri::webview::PageLoadEvent::Started
+                )),
+            );
+        });
         let view = window
             .add_child(
                 builder,
@@ -549,7 +840,14 @@ impl Fabric {
         let old = p.view(&self.0);
         let view = match &old {
             Some(v) => v.clone(),
-            None => self.build(p, &dest)?,
+            None => {
+                if let UserProfile::Custom(name) = &p.info.options.profile {
+                    p.profile_lock = Some(profile_lock(&profile_root(&self.0)?, name, false)?);
+                }
+                self.build(p, &dest)
+                    .await
+                    .inspect_err(|_| p.profile_lock = None)?
+            }
         };
         let source = view.window();
         let switching = source.label() != dest.label();
@@ -580,7 +878,8 @@ impl Fabric {
         if let Err(e) = result {
             self.event("stateChanged", &p.info, json!({}));
             if old.is_none() {
-                close_child(view).map_err(|_| err("RECOVERY_FAILED"))?
+                close_child(view).map_err(|_| err("RECOVERY_FAILED"))?;
+                p.profile_lock = None;
             } else {
                 if switching {
                     view.reparent(&source).map_err(|_| err("RECOVERY_FAILED"))?
@@ -997,6 +1296,7 @@ impl Fabric {
                         .unwrap()
                         .remove(&p.info.generation);
                     p.label = None;
+                    p.profile_lock = None;
                     p.info.title.clear();
                     p.info.loading = false;
                 }
@@ -1032,6 +1332,7 @@ impl Fabric {
                     .lock()
                     .unwrap()
                     .remove(&p.info.generation);
+                p.profile_lock = None;
                 let native = p.label.take().unwrap();
                 let _ = self
                     .0
@@ -1130,6 +1431,7 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             get_page,
             list_pages,
             close_page,
+            clear_custom_profile,
             mount_page,
             unmount_page,
             apply_presentation,
@@ -1155,6 +1457,7 @@ mod tests {
                     id: "editor".into(),
                     url: "/editor".into(),
                     keep_alive: KeepAlive::default(),
+                    profile: UserProfile::default(),
                 },
                 generation: 1,
                 revision: 1,
@@ -1166,6 +1469,7 @@ mod tests {
             },
             history: vec![],
             label: None,
+            profile_lock: None,
             idle: 1,
             timer: None,
         }
@@ -1185,6 +1489,18 @@ mod tests {
             "javascript:alert(1)",
         ] {
             assert_eq!(page_url(url).unwrap_err().code, "INVALID_URL");
+        }
+    }
+
+    #[test]
+    fn profiles_default_to_isolation_and_validate_custom_directories() {
+        let options: PageOptions = serde_json::from_value(json!({"id":"x","url":"/"})).unwrap();
+        assert_eq!(options.profile, UserProfile::Ephemeral);
+        let custom: UserProfile = serde_json::from_value(json!({"custom":"work-1"})).unwrap();
+        assert!(custom.validate().is_ok());
+        assert!(!profile_folder("Work").eq_ignore_ascii_case(&profile_folder("work")));
+        for name in ["", "../escape", "a/b", "C:", "."] {
+            assert!(UserProfile::Custom(name.into()).validate().is_err());
         }
     }
 

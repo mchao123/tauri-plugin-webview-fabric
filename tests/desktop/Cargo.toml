@@ -7,3 +7,6 @@ tauri-build="2"
 [dependencies]
 tauri="2"
 tauri-plugin-webview-fabric={path="../.."}
+
+webview2-com="0.39.1"
+windows="0.62"

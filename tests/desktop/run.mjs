@@ -7,6 +7,7 @@ const ui = root + "/ui";
 mkdirSync(ui, { recursive: true });
 cpSync("dist", ui, { recursive: true });
 cpSync(root + "/index.html", ui + "/index.html");
+cpSync(root + "/probe.html", ui + "/probe.html");
 cpSync("node_modules/@tauri-apps/api", ui + "/api", { recursive: true });
 const result = spawnSync(
   "cargo",

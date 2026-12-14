@@ -1840,6 +1840,8 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-webview-fabric",
+ "webview2-com",
+ "windows",
 ]
 
 [[package]]
@@ -3157,9 +3159,10 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-webview-fabric"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
+ "getrandom 0.4.3",
  "serde",
  "serde_json",
  "tauri",

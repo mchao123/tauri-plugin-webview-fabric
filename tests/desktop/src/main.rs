@@ -19,9 +19,59 @@ fn port(value: tauri::State<u16>) -> u16 {
     *value
 }
 #[tauri::command]
-fn finish(message: String) {
+async fn private_views(app: tauri::AppHandle) -> bool {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_13;
+    use windows::core::{BOOL, Interface};
+    let mut names = std::collections::HashSet::new();
+    for id in children(app.clone()) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.get_webview(&id)
+            .unwrap()
+            .with_webview(move |webview| unsafe {
+                let profile = webview
+                    .controller()
+                    .CoreWebView2()
+                    .unwrap()
+                    .cast::<ICoreWebView2_13>()
+                    .unwrap()
+                    .Profile()
+                    .unwrap();
+                let mut private = BOOL::default();
+                profile.IsInPrivateModeEnabled(&mut private).unwrap();
+                let mut name = windows::core::PWSTR::null();
+                profile.ProfileName(&mut name).unwrap();
+                tx.send((
+                    private.as_bool(),
+                    webview2_com::CoTaskMemPWSTR::from(name).to_string(),
+                ))
+                .unwrap();
+            })
+            .unwrap();
+        let (private, name) = rx.recv().unwrap();
+        if !private || !names.insert(name) {
+            return false;
+        }
+    }
+    names.len() == 2
+}
+#[tauri::command]
+fn custom_storage_released(app: tauri::AppHandle) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lock = app
+        .path()
+        .app_local_data_dir()
+        .unwrap()
+        .join("webview-fabric/profile-test/EBWebView/Default/Local Storage/leveldb/LOCK");
+    std::fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(lock)
+        .is_ok()
+}
+#[tauri::command]
+fn finish(app: tauri::AppHandle, message: String) {
     println!("{message}");
-    std::process::exit(if message == "PASS" { 0 } else { 1 })
+    app.exit(if message == "PASS" { 0 } else { 1 })
 }
 fn main() {
     std::thread::spawn(|| {
@@ -42,6 +92,8 @@ fn main() {
         .plugin(tauri_plugin_webview_fabric::init())
         .invoke_handler(tauri::generate_handler![
             finish,
+            custom_storage_released,
+            private_views,
             children,
             port,
             close_last,

@@ -89,8 +89,8 @@ Automatic detection uses `IntersectionObserver` and can take about 100 ms. For a
 From the Tauri app root, install both packages.
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.1.0
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.1
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.2.0
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.2
 ```
 
 For local development, run `npm ci` in the plugin checkout. Use its directory as the npm dependency and a Cargo path dependency in `src-tauri/Cargo.toml`.
@@ -120,7 +120,30 @@ One page has one active mount. A previous mount remains eligible for automatic r
 
 ## Page lifetime
 
-`create` registers a logical page. The first mount creates the native WebView. `getOrCreate` atomically reuses an ID if its initial URL and `keepAlive` match. Conflicts return `CONFIG_CONFLICT`. Use `get(id)`, `has(id)`, `list()` and `close(id)` to manage the registry.
+`create` registers a logical page. The first mount creates the native WebView. `getOrCreate` atomically reuses an ID if its initial URL, `profile` and `keepAlive` match. Conflicts return `CONFIG_CONFLICT`. Use `get(id)`, `has(id)`, `list()` and `close(id)` to manage the registry.
+
+Select a profile in `create` or `getOrCreate`. To keep sharing the main login after upgrading, pass `profile: "main"` explicitly.
+
+```ts
+const url = "https://example.com";
+await WebviewFabric.create({ id: "guest", url }); // ephemeral
+await WebviewFabric.create({ id: "shared", url, profile: "main" });
+await WebviewFabric.create({ id: "work", url, profile: { custom: "work" } });
+```
+
+- Omit `profile` or pass `"ephemeral"` for a separate InPrivate profile per native WebView (WebView2 101+). Moves and keep-alive preserve the session. Rebuilding uses a fresh profile. WebView2 manages private browsing data and can retain runtime files and profile directories. The plugin does not scan or delete them.
+- `"main"` shares same-origin cookies and local storage with the configured `main` window, falling back to the first configured window. It must exist at first mount.
+- `{ custom: "work" }` persists under `webview-fabric/profile-work` in the app local data directory. Identical names share data. Use 1 to 64 ASCII letters, digits, underscores or hyphens. Names are case-sensitive.
+
+**Clear custom profile data**
+
+Grant `webview-fabric:allow-clear-custom-profile` to a trusted window's capability. From Rust use `Fabric::new(app).clear_custom_profile("work").await?`.
+
+```ts
+await WebviewFabric.clearCustomProfile("work");
+```
+
+For open profiles this waits for WebView2 to clear browsing data across all pages sharing that profile. Pages stay mounted. In-memory state may require a reload and scripts can write new data. For closed profiles it removes the custom data directory. Missing directories succeed. Another process may cause `PROFILE_IN_USE`. Only custom names are accepted. Main and private sessions are unaffected.
 
 | `keepAlive`                | When the page has no active mount                                                          |
 | -------------------------- | ------------------------------------------------------------------------------------------ |
@@ -166,6 +189,7 @@ async fn register(app: &tauri::AppHandle) -> Result<(), FabricError> {
         id: "github".into(),
         url: "https://github.com/tauri-apps/tauri".into(),
         keep_alive: KeepAlive::default(),
+        profile: Default::default(),
     }).await?;
     Ok(())
 }

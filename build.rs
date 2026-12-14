@@ -1,6 +1,7 @@
 fn main() {
     tauri_plugin::Builder::new(&[
         "create_page",
+        "clear_custom_profile",
         "get_page",
         "list_pages",
         "mount_page",

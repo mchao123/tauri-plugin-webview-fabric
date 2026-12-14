@@ -53,6 +53,10 @@
         },
         (e) => assert(e.code === "CONFIG_CONFLICT", e),
       );
+      await f.getOrCreate({ id: "editor", url, profile: "main" }).then(
+        () => { throw Error("profile overwritten"); },
+        (e) => assert(e.code === "CONFIG_CONFLICT", e),
+      );
       let veto = await page.on("beforeMount", async () => {
         await f.list();
         return false;
@@ -142,6 +146,46 @@
       const idle = await f.create({ id: "idle", url, keepAlive: 120 });
       await check("idle timeout", () => idle.state === "closed");
       for (const remaining of await f.list()) await remaining.close();
+      localStorage.setItem("fabric-test", "host");
+      const probe = async (id, profile, expected) => {
+        const child = await f.create({ id, url: "/probe.html", profile });
+        const placement = await child.mount(target);
+        await check("profile " + id + " expected " + expected, () => child.title === expected);
+        await placement.unmount();
+        return child;
+      };
+      const isolated = await probe("first", undefined, "empty");
+      const other = await probe("other", "ephemeral", "empty");
+      assert(await invoke("private_views"), "expected distinct InPrivate profiles");
+      await isolated.close();
+      // Recreate the same page while the other private session is still alive.
+      await (await probe("first", undefined, "empty")).close();
+      await other.navigate("/probe.html?check");
+      await check("sibling session survived", () => other.title === "child");
+      await other.close();
+      await (await probe("shared", "main", "host")).close();
+      assert(localStorage.getItem("fabric-test") === "child", "main profile");
+      localStorage.removeItem("fabric-test");
+      const custom = { custom: "test" };
+      await f.clearCustomProfile("../test").then(
+        () => { throw Error("invalid name accepted"); },
+        (e) => assert(e.code === "INVALID_PROFILE", e),
+      );
+      await f.clearCustomProfile("test");
+      const saved = await probe("saved", custom, "empty");
+      const live = await saved.mount(target);
+      await f.clearCustomProfile("test");
+      assert(live.active, "clear detached live page");
+      await saved.navigate("/probe.html?cleared");
+      await check("live data cleared", () => saved.title === "cleared-empty");
+      await saved.close();
+      await check("custom storage release", () => invoke("custom_storage_released"));
+      await (await probe("reopened", custom, "child")).close();
+      await (await probe("write-again", custom, "empty")).close();
+      await f.clearCustomProfile("test");
+      await f.clearCustomProfile("test");
+      await (await probe("cleared", custom, "empty")).close();
+      await f.clearCustomProfile("test");
       const persist = await f.create({ id: "persist", url, keepAlive: true });
       await persist.mount(target);
       await check("persist title", () => persist.title === "fabric");

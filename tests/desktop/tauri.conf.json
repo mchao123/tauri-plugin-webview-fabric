@@ -26,7 +26,8 @@
           ],
           "permissions": [
             "core:default",
-            "webview-fabric:default"
+            "webview-fabric:default",
+            "webview-fabric:allow-clear-custom-profile"
           ]
         }
       ]

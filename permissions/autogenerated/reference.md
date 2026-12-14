@@ -83,6 +83,32 @@ Denies the capture_frame command without any pre-configured scope.
 <tr>
 <td>
 
+`webview-fabric:allow-clear-custom-profile`
+
+</td>
+<td>
+
+Enables the clear_custom_profile command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-clear-custom-profile`
+
+</td>
+<td>
+
+Denies the clear_custom_profile command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `webview-fabric:allow-close-page`
 
 </td>
