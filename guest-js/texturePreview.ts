@@ -1,5 +1,7 @@
 import { WebviewError } from "./bridge.js";
 
+const RESIZE_INTERVAL_MS = 1000 / 60;
+
 type TextureHost = {
   getTextureStream?: (id: string) => Promise<MediaStream>;
 };
@@ -13,18 +15,42 @@ export function textureAvailable() {
 }
 
 export class TexturePreview {
-  readonly video = document.createElement("video");
   private stream?: MediaStream;
   private closed = false;
   private cancel?: () => void;
+  private nextResizeAt = 0;
+  private resizeTimer?: ReturnType<typeof setTimeout>;
 
-  constructor(readonly size: string) {
+  constructor(private size: string, readonly video: HTMLVideoElement) {
     this.video.muted = true;
     this.video.playsInline = true;
     this.video.autoplay = true;
     this.video.disablePictureInPicture = true;
     this.video.style.cssText =
       "position:absolute;max-width:none;max-height:none;pointer-events:none;object-fit:fill;cursor:inherit";
+  }
+
+  // Apply the first change immediately. Later changes share one fixed deadline.
+  shouldResize(size: string, recheck: () => void) {
+    const now = performance.now();
+    if (size !== this.size && now < this.nextResizeAt) {
+      if (this.resizeTimer === undefined) {
+        this.resizeTimer = setTimeout(() => {
+          this.resizeTimer = undefined;
+          if (!this.closed) recheck();
+        }, Math.ceil(this.nextResizeAt - now));
+      }
+      return false;
+    }
+    clearTimeout(this.resizeTimer);
+    this.resizeTimer = undefined;
+    if (size === this.size) return false;
+    this.nextResizeAt = now + RESIZE_INTERVAL_MS;
+    return true;
+  }
+
+  resized(size: string) {
+    this.size = size;
   }
 
   async connect(id: string, lost: () => void) {
@@ -42,10 +68,12 @@ export class TexturePreview {
       };
       this.cancel = () => {
         clearTimeout(timer);
+        video.cancelVideoFrameCallback(firstFrame);
         resolve();
       };
       video.onerror = () => fail("Texture playback failed");
-      video.requestVideoFrameCallback(() => {
+      const firstFrame = video.requestVideoFrameCallback(() => {
+        if (this.closed) return;
         clearTimeout(timer);
         playing = true;
         resolve();
@@ -67,6 +95,7 @@ export class TexturePreview {
 
   dispose() {
     this.closed = true;
+    clearTimeout(this.resizeTimer);
     this.cancel?.();
     this.video.onerror = null;
     for (const track of this.stream?.getTracks() ?? []) {
@@ -74,6 +103,5 @@ export class TexturePreview {
       track.stop();
     }
     this.video.srcObject = null;
-    this.video.remove();
   }
 }

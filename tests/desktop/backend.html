@@ -23,16 +23,96 @@
     });
     const errors = [];
     await WebviewFabric.on("error", event => errors.push(event.error?.code));
+    await invoke("show_test_window");
     const mount = await page.mount(target, {displayMode:"auto", previewBackend:"texture"});
     await page.waitForLoadState("load", {timeout:3000});
     await check("initial native", () => mount.presentation === "native");
-    await mount.setDisplayMode("preview");
     const video = () => target.querySelector("video");
     const pixel = () => {
       const ctx = document.createElement("canvas").getContext("2d", {willReadFrequently:true});
       ctx.drawImage(video(), 0, 0, 1, 1);
       return ctx.getImageData(0,0,1,1).data;
     };
+    await check("native warm stream", () => video()?.videoWidth > 0 && pixel()[0] > 180);
+    const nativeState = await invoke("child_state");
+    assert(nativeState[0] && nativeState[1], "expected DirectComposition layered child");
+    const screen = async (green) => {
+      let rgb;
+      for (let i = 0; i < 15; i++) {
+        await wait(40);
+        rgb = await invoke("overlay_pixel");
+        if (rgb[green ? 1 : 0] > 180 && rgb[green ? 0 : 1] < 80 && rgb[2] < 80) return rgb;
+      }
+      return rgb;
+    };
+    const before = await screen(false);
+    const early = document.createElement("div");
+    const initialVideo = video();
+    const initialStream = initialVideo.srcObject;
+    const visible = () => getComputedStyle(initialVideo).opacity === "1" && initialVideo.getClientRects().length > 0;
+    assert(visible(), "warm video visible behind native WebView");
+    const samples = [];
+    let sampling = true;
+    const sampleTransition = async () => {
+      while (sampling) {
+        samples.push({ visible: visible(), rgb: await invoke("overlay_pixel", {beside:true}) });
+        await new Promise(requestAnimationFrame);
+      }
+    };
+    const transition = sampleTransition();
+    early.style.cssText = "position:fixed;left:68px;top:93px;width:37px;height:25px;background:lime;z-index:40";
+    document.body.append(early);
+    await check("first automatic occlusion", () => mount.presentation === "preview");
+    const coveredState = await invoke("child_state");
+    const during = await screen(true);
+    assert(!coveredState[0], "child HWND still in host on first occlusion");
+    assert(video() === initialVideo && initialVideo.srcObject === initialStream &&
+      visible(), "first overlay shows existing video");
+    early.remove();
+    await check("first automatic restore", () => mount.presentation === "native");
+    const restoredState = await invoke("child_state");
+    const after = await screen(false);
+    const evidence = JSON.stringify({nativeState, coveredState, restoredState, before, during, after});
+    assert(restoredState[0] && !coveredState[1] && restoredState[1] === nativeState[1] &&
+      before[0] > 180 && during[1] > 180 && during[0] < 80 && after[0] > 180, evidence);
+    sampling = false;
+    await transition;
+    const blank = samples.filter(({visible, rgb:[r,g,b]}) => !visible || r < 150 || g > 100 || b > 100);
+    assert(samples.length > 1 && !blank.length, "blank during switch " + JSON.stringify(blank));
+    assert(visible() && initialVideo.srcObject === initialStream, "video stays visible after restore");
+    const original = video(), warm = original.srcObject, live = warm.getVideoTracks()[0];
+    const sameStream = () => video() === original && original.srcObject === warm &&
+      warm.getVideoTracks()[0] === live && live.readyState === "live";
+    const sample = async () => {
+      let frames = 0, handle;
+      const count = () => { frames++; handle = original.requestVideoFrameCallback(count); };
+      handle = original.requestVideoFrameCallback(count);
+      const start = performance.now();
+      await wait(1200);
+      original.cancelVideoFrameCallback(handle);
+      return frames * 1000 / (performance.now() - start);
+    };
+    target.style.margin = "80px 0 0 90px";
+    await page.eval(`document.body.innerHTML = '<div style="position:fixed;inset:0;background:linear-gradient(to right,red 50%,blue 50%)"></div>'`);
+    const cut = () => {
+      const ctx = document.createElement("canvas").getContext("2d", {willReadFrequently:true});
+      ctx.drawImage(original,0,0,100,1);
+      const rgba = ctx.getImageData(0,0,100,1).data;
+      return rgba[48*4] > 180 && rgba[52*4+2] > 180 && rgba[98*4+2] > 180;
+    };
+    await check("snapshot after moving WebView", cut);
+    await page.eval(`document.body.innerHTML = ""; window.paint = setInterval(() => {
+      document.body.style.background = "rgb(240," + Math.floor(performance.now()%200) + ",0)";
+    }, 10)`);
+    const nativeFps = await sample();
+    await mount.setDisplayMode("preview");
+    const previewFps = await sample();
+    const metrics = JSON.stringify({nativeFps, previewFps, overlay:JSON.parse(evidence)});
+    assert(nativeFps > 6 && nativeFps < 18 && previewFps > nativeFps, metrics);
+    await page.eval("clearInterval(window.paint); document.body.style.background='red'");
+    target.style.margin = "0";
+    await wait(120);
+    assert(sameStream(), "first switch preserves native stream");
     assert(mount.activePreviewBackend === "texture" && !target.querySelector("canvas"), "texture required");
     await check("red texture", () => pixel()[0] > 180 && pixel()[2] < 80);
     await page.eval("addEventListener('click', () => document.body.style.background='blue', {once:true})");
@@ -47,24 +127,70 @@
     }
     await check("live blue", () => pixel()[2] > 180 && pixel()[0] < 80);
     await mount.setDisplayMode("auto");
-    await check("native restored", () => !video() && mount.presentation === "native");
+    await check("native restored", () => sameStream() && mount.presentation === "native");
+    await page.eval("document.body.style.background = 'lime'");
+    await check("live native snapshot", () => pixel()[1] > 180 && pixel()[2] < 80);
     const overlay = document.createElement("div");
     overlay.style.cssText = "position:fixed;top:20px;left:20px;width:50px;height:50px;background:red;z-index:10";
     document.body.append(overlay);
     await check("occlusion", () => mount.activePreviewBackend === "texture");
+    assert(!(await invoke("child_state"))[0], "child HWND still in host");
+    assert(sameStream() && !target.querySelector("canvas"), "occlusion reuses warm texture");
     assert(document.elementFromPoint(30,30) === overlay, "overlay covers texture");
     assert(video().style.clipPath.includes("round"), "rounded texture");
     const first = video();
+    await page.eval("document.body.style.background = 'blue'");
+    await check("blue before resize", () => pixel()[2] > 180);
     const oldWidth = first.videoWidth;
-    target.style.width = "381px";
-    await check("resize", () => video() !== first && video()?.videoWidth > 0 && video().videoWidth < oldWidth);
-    assert(!first.srcObject, "old texture released");
+    const stream = first.srcObject;
+    const track = stream.getVideoTracks()[0];
+    await page.eval(`document.head.appendChild(document.createElement('style')).textContent =
+      '@media (max-width: 440px) and (min-width: 350px) { body { background: lime !important } }'`);
+    let resizes = 0, sawResponsiveLayout = false;
+    const countResize = () => ++resizes;
+    first.addEventListener("resize", countResize);
+    for (let width = 476; width >= 320; width -= 4) {
+      target.style.width = width + "px";
+      await wait(8);
+      if (pixel()[1] > 180) sawResponsiveLayout = true;
+    }
+    assert(sawResponsiveLayout && resizes > 1, "responsive layout during drag");
+    const finalWidth = (Math.round(320 * devicePixelRatio) + 1) & ~1;
+    await check("settled resize", () => first.videoWidth === finalWidth && pixel()[2] > 180);
+    await wait(60);
+    const settled = resizes;
+    await wait(250);
+    first.removeEventListener("resize", countResize);
+    assert(resizes === settled && resizes < 40, "unexpected video resizes " + resizes);
+    target.style.width = "480px";
+    await check("restore after drag", () => first.videoWidth === oldWidth);
+    for (const width of [381, 320, 419, 375]) {
+      target.style.width = width + "px";
+      const channel = width >= 350 && width <= 440 ? 1 : 2;
+      await check("shrink " + width, () => first.videoWidth > 0 && first.videoWidth < oldWidth && pixel()[channel] > 180);
+      target.style.width = "480px";
+      await check("grow " + width, () => first.videoWidth === oldWidth && pixel()[2] > 180);
+    }
+    assert(video() === first && first.srcObject === stream &&
+      stream.getVideoTracks()[0] === track && track.readyState === "live", "resize preserves stream");
     target.style.display = "none";
-    await check("hide", () => !video() && mount.presentation === "hidden");
+    await check("hide", () => video() === first && mount.presentation === "hidden");
+    assert(!first.srcObject, "hidden texture released");
     target.style.display = "";
     await check("show", () => video() && mount.activePreviewBackend === "texture");
+    await check("blue before uncover", () => pixel()[2] > 180);
+    const outgoing = video().srcObject;
     overlay.remove();
-    await check("uncovered", () => mount.presentation === "native" && !video());
+    await check("uncovered", () => mount.presentation === "native");
+    assert(video() === first && video().srcObject === outgoing && outgoing.active, "live after uncover");
+    for (let i = 0; i < 5; ++i) {
+      await mount.setDisplayMode("preview");
+      assert(mount.activePreviewBackend === "texture" && video().srcObject === outgoing, "repeat preview");
+      await mount.setDisplayMode("auto");
+      assert(mount.presentation === "native" && video().srcObject === outgoing && outgoing.active, "repeat native");
+    }
+    await page.eval("document.body.style.background = 'lime'");
+    await check("native still live after switching", () => pixel()[1] > 180);
     const next = document.createElement("div");
     next.style.cssText = "width:300px;height:160px";
     document.body.append(next);
@@ -82,7 +208,7 @@
     const strict = await page.mount(target, {displayMode:"preview", previewBackend:"texture"});
     video().srcObject.getVideoTracks()[0].dispatchEvent(new Event("ended"));
     await check("strict stream failure", () => errors.includes("TEXTURE_UNAVAILABLE") &&
-      strict.presentation === "hidden" && !strict.activePreviewBackend && !video());
+      strict.presentation === "hidden" && !strict.activePreviewBackend && !video().srcObject);
     assert(!target.querySelector("canvas"), "strict backend cannot fall back");
     await strict.setDisplayMode("auto");
     await check("strict native recovery", () => strict.presentation === "native");
@@ -90,7 +216,7 @@
     const automatic = await page.mount(target, {displayMode:"preview"});
     await check("automatic video", () => automatic.activePreviewBackend === "texture");
     video().srcObject.getVideoTracks()[0].dispatchEvent(new Event("ended"));
-    await check("runtime JPEG fallback", () => automatic.activePreviewBackend === "jpeg" && !video() && target.querySelector("canvas"));
+    await check("runtime JPEG fallback", () => automatic.activePreviewBackend === "jpeg" && !video().srcObject && target.querySelector("canvas"));
     await automatic.setDisplayMode("preview");
     assert(automatic.activePreviewBackend === "texture" && !target.querySelector("canvas"), "retry texture");
     await automatic.unmount();
@@ -100,6 +226,6 @@
     await page.close();
     await mount.unmount();
     assert(errors.length === 1 && errors[0] === "TEXTURE_UNAVAILABLE", JSON.stringify(errors));
-    await invoke("finish", {message:"PASS"});
+    await invoke("finish", {message:"PASS", metrics});
   }
 </script>

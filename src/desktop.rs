@@ -1184,12 +1184,27 @@ async fn apply_presentation(
     id: String,
     token: String,
     layout: Layout,
+    reuse_texture: Option<bool>,
 ) -> Result<Option<String>> {
     let f = Fabric::new(caller.app_handle());
     let entry = f.find(&id)?;
     let mut p = entry.lock().await;
     let view = p.validate(&caller, &token)?;
-    if let Err(error) = layout.apply(&view).await {
+    let texture = layout.presentation != Presentation::Hidden && layout.texture;
+    let reuse = texture && reuse_texture == Some(true);
+    if reuse {
+        let previous = &p.active().ok_or(err("INACTIVE_MOUNT"))?.layout;
+        if !previous.texture || previous.presentation == Presentation::Hidden {
+            return Err(err("TEXTURE_UNAVAILABLE"));
+        }
+        layout
+            .update_texture(&view, previous.presentation != layout.presentation)
+            .await
+            .map_err(|message| FabricError {
+                code: "TEXTURE_UNAVAILABLE",
+                message,
+            })?;
+    } else if let Err(error) = layout.apply(&view).await {
         if let Some(s) = p.active() {
             s.layout
                 .apply(&view)
@@ -1198,7 +1213,6 @@ async fn apply_presentation(
         }
         return Err(error.into());
     }
-    let texture = layout.presentation == Presentation::Preview && layout.texture;
     let previous = p.history.last_mut().ok_or(err("INACTIVE_MOUNT"))?;
     let changed = previous.layout.presentation != layout.presentation;
     let presentation = layout.presentation;
@@ -1213,8 +1227,8 @@ async fn apply_presentation(
             json!({"presentation":presentation}),
         )
     }
-    if texture {
-        return crate::texture::start(&view, &caller)
+    if texture && !reuse {
+        return crate::texture::start(&view, &caller, presentation == Presentation::Native)
             .await
             .map(Some)
             .map_err(|message| FabricError {

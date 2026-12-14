@@ -40,7 +40,11 @@ async fn set_child_layer(webview: &Webview, visible: bool) -> Result<(), String>
         .ok_or_else(|| "WebView closed before its layer changed".to_string())?
 }
 
-async fn reset_child_surface(webview: &Webview, corner_radii: [[f64; 2]; 4]) -> Result<(), String> {
+async fn reset_child_surface(
+    webview: &Webview,
+    corner_radii: [[f64; 2]; 4],
+    keep_texture: bool,
+) -> Result<(), String> {
     let id = webview.label().to_owned();
     let (send, receive) = tokio::sync::oneshot::channel();
     webview
@@ -48,7 +52,9 @@ async fn reset_child_surface(webview: &Webview, corner_radii: [[f64; 2]; 4]) -> 
             if send.is_closed() {
                 return;
             }
-            crate::texture::stop(&id);
+            if !keep_texture {
+                crate::texture::stop(&id);
+            }
             crate::capture::stop_motion(&id, &platform);
             let _ = send.send(
                 crate::corner_clip::apply(&platform, corner_radii)
@@ -93,6 +99,56 @@ impl Layout {
             corner_radii: None,
         }
     }
+    pub async fn update_texture(&self, webview: &Webview, switching: bool) -> Result<(), String> {
+        use crate::texture::{Update, update};
+        self.validate_bounds()?;
+        let native = self.presentation == Presentation::Native;
+        if switching {
+            if !native {
+                // The DirectComposition visual belongs to the current parent.
+                // Detach it before Offscreen changes the HWND parent.
+                reset_child_surface(webview, [[0.0; 2]; 4], true).await?;
+                set_child_layer(webview, false).await?;
+            }
+            update(
+                webview,
+                if native {
+                    Update::Native
+                } else {
+                    Update::Offscreen
+                },
+            )
+            .await?;
+        }
+        let (x, y) = if native { (self.x, self.y) } else { (0., 0.) };
+        webview
+            .set_bounds(Rect {
+                position: LogicalPosition::new(x, y).into(),
+                size: LogicalSize::new(self.width, self.height).into(),
+            })
+            .map_err(|e| e.to_string())?;
+        if native {
+            reset_child_surface(webview, self.corner_radii.unwrap_or_default(), true).await?;
+            set_child_layer(webview, true).await
+        } else {
+            update(webview, Update::Resize).await
+        }
+    }
+
+    fn validate_bounds(&self) -> Result<(), String> {
+        let Self {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } = *self;
+        if ![x, y, width, height].iter().all(|n| n.is_finite()) || width <= 0. || height <= 0. {
+            return Err("Invalid bounds".into());
+        }
+        Ok(())
+    }
+
     pub async fn apply(&self, webview: &Webview) -> Result<(), String> {
         let Self {
             x,
@@ -104,9 +160,7 @@ impl Layout {
             ..
         } = *self;
         let visible = presentation == Presentation::Native;
-        if ![x, y, width, height].iter().all(|n| n.is_finite()) || width <= 0. || height <= 0. {
-            return Err("Invalid bounds".into());
-        }
+        self.validate_bounds()?;
 
         if visible {
             // Restore the real parent before applying native bounds.
@@ -115,7 +169,7 @@ impl Layout {
                 .with_webview(move |_| crate::texture::stop(&id))
                 .map_err(|e| e.to_string())?;
         } else {
-            reset_child_surface(webview, [[0.0; 2]; 4]).await?;
+            reset_child_surface(webview, [[0.0; 2]; 4], false).await?;
             set_child_layer(webview, false).await?;
         }
 
@@ -127,7 +181,7 @@ impl Layout {
             .map_err(|error| error.to_string())?;
 
         if visible {
-            reset_child_surface(webview, corner_radii.unwrap_or_default()).await?;
+            reset_child_surface(webview, corner_radii.unwrap_or_default(), false).await?;
             set_child_layer(webview, true).await?;
         }
 

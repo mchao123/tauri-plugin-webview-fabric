@@ -7,7 +7,7 @@ English · [简体中文](./README.zh-CN.md)
 
 Mount a native Tauri child WebView in a DOM element, draw app UI over it, and move the same running page between windows.
 
-**New in 0.3.1** — Manage cookies from Rust or TypeScript. Query one cookie by name, list or update cookies for the current URL, or clear a live profile's cookies while retaining local storage. Each operation has a separate opt-in permission.
+**Fixed in 0.3.2** Shared texture previews keep the same video track as overlays appear and disappear. This reduces flicker during transitions and fixes cases where the native WebView remained above an overlay.
 
 **New in 0.3.0** — Covered views now prefer GPU shared textures and fall back to JPEG automatically. Upgrade the npm package and Rust crate together. Each lookup returns an independent handle, so compare `id` and `generation` to identify the same page.
 
@@ -99,7 +99,9 @@ const mount = await page.mount(element, {
 });
 ```
 
-`displayMode: "auto"` keeps the native WebView visible while unobstructed. The selected backend applies when the mount is covered or clipped. Use `displayMode: "preview"` for a persistent preview.
+`displayMode: "auto"` keeps the native WebView visible while unobstructed. With shared textures, the plugin uses the same WebView2 snapshot API as the Canvas preview to capture only the child WebView. A worker decodes each JPEG for upload to the existing texture stream. Updates target 15 FPS and skip missed intervals. Choose `previewBackend: "jpeg"` to disable snapshots during native display.
+
+When covered or clipped, the child WebView moves to an offscreen window and capture switches to that window without the 15 FPS limit. Normal transitions retain the same video track. Hiding or unmounting releases the stream. If native capture is unavailable, the plugin tries offscreen capture when preview starts. Use `displayMode: "preview"` for a persistent preview.
 
 - `auto` (default) prefers shared textures and falls back to JPEG when unavailable, on startup failure or when the video track ends.
 - `texture` requires shared textures and reports `TEXTURE_UNAVAILABLE` on failure. It never falls back to JPEG.
@@ -122,8 +124,8 @@ These figures count receiver-side `requestVideoFrameCallback` callbacks. Results
 From the Tauri app root, install both packages.
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.1
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3.1
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.2
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3.2
 ```
 
 For local development, run `npm ci` in the plugin checkout. Use its directory as the npm dependency and a Cargo path dependency in `src-tauri/Cargo.toml`.

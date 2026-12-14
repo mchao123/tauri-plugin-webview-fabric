@@ -12,6 +12,8 @@
 #include <wrl.h>
 #include "texture_abi.h"
 #include <memory>
+#include <atomic>
+#include <utility>
 
 using namespace winrt;
 using namespace winrt::Windows::Graphics::Capture;
@@ -44,6 +46,7 @@ struct CaptureHost {
         width = bounds.right;
         height = bounds.bottom;
         if (!width || !height || width > 16384 || height > 16384) throw hresult_invalid_argument();
+        position = {};
         MapWindowPoints(source, parent, &position, 1);
         const int left = GetSystemMetrics(SM_XVIRTUALSCREEN) - int(width) - 64;
         window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"",
@@ -52,19 +55,25 @@ struct CaptureHost {
         if (!window) throw_last_error();
         if (!SetParent(source, window)) throw_last_error();
         child = source;
+        if (GetAncestor(child, GA_ROOT) != window) throw hresult_error(E_UNEXPECTED);
         if (!SetWindowPos(child, HWND_TOP, 0, 0, width, height, SWP_NOACTIVATE)) throw_last_error();
         ShowWindow(window, SW_SHOWNOACTIVATE);
     }
 
-    ~CaptureHost() {
+    void restore() {
         if (!window) return;
         ShowWindow(window, SW_HIDE);
         if (child && GetParent(child) == window && IsWindow(parent)) {
-            if (!SetParent(child, parent)) return;
+            if (!SetParent(child, parent)) throw_last_error();
             SetWindowPos(child, HWND_BOTTOM, position.x, position.y, 0, 0,
                          SWP_NOACTIVATE | SWP_NOSIZE);
         }
         DestroyWindow(window);
+        window = nullptr;
+    }
+
+    ~CaptureHost() {
+        try { restore(); } catch (...) {}
     }
 };
 
@@ -73,57 +82,50 @@ struct PreviewStream {
     CaptureHost host;
     Device device;
     com_ptr<TextureStream> stream;
+    IDirect3DDevice captureDevice{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
     GraphicsCaptureSession session{nullptr};
     EventRegistrationToken token{};
     unsigned allocated = 0;
 
+    HWND child = nullptr;
+    bool native = false, started = false;
+    com_ptr<ID3D11Texture2D> snapshot;
     HRESULT failure = S_OK;
     HWND dispatcher = nullptr;
+    std::shared_ptr<std::atomic_bool> pending = std::make_shared<std::atomic_bool>(false);
     Direct3D11CaptureFramePool::FrameArrived_revoker subscription;
     const char* stage = "environment";
 
     static LRESULT CALLBACK dispatch(HWND window, UINT message, WPARAM w, LPARAM l) noexcept {
-        if (message != WM_APP) return DefWindowProcW(window, message, w, l);
+        if (message != WM_APP && message != WM_APP + 1) return DefWindowProcW(window, message, w, l);
         auto self = reinterpret_cast<PreviewStream*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         if (self && SUCCEEDED(self->failure)) {
-            try { self->submit(); }
+            self->pending->store(false);
+            try {
+                if (message == WM_APP + 1 && !self->started) {
+                    self->started = true;
+                    if (self->session) self->session.StartCapture();
+                } else if (message == WM_APP && self->pool) self->submit();
+            }
             catch (...) { self->failure = to_hresult(); self->stream->Stop(); }
         }
         return 0;
     }
 
-    void init(HWND source, IUnknown* env, LPCWSTR id, LPCWSTR origin) {
+    void init(HWND source, IUnknown* env, LPCWSTR id, LPCWSTR origin, bool initialNative) {
         com_ptr<TextureEnvironment> factory;
         check_hresult(env->QueryInterface(__uuidof(TextureEnvironment), factory.put_void()));
         stage = "create stream";
         check_hresult(factory->CreateTextureStream(id, device.gpu.get(), stream.put()));
         stage = "origin";
         check_hresult(stream->AddAllowedOrigin(origin, FALSE));
-        stage = "offscreen host";
-        host.attach(source);
-        stage = "capture";
-        auto capture = get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
-        GraphicsCaptureItem item{nullptr};
-        check_hresult(capture->CreateForWindow(host.window, guid_of<GraphicsCaptureItem>(), put_abi(item)));
+        child = source;
+        if (!(GetWindowLongW(child, GWL_STYLE) & WS_CHILD))
+            throw hresult_invalid_argument();
         com_ptr<::IInspectable> inspectable;
         check_hresult(CreateDirect3D11DeviceFromDXGIDevice(device.gpu.as<IDXGIDevice>().get(), inspectable.put()));
-        pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            inspectable.as<IDirect3DDevice>(), DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, item.Size());
-        session = pool.CreateCaptureSession(item);
-        if (auto cursor = session.try_as<IGraphicsCaptureSession2>())
-            cursor.IsCursorCaptureEnabled(false);
-        if (auto rate = session.try_as<IGraphicsCaptureSession5>())
-            rate.MinUpdateInterval(std::chrono::milliseconds(1));
-        auto handler = Microsoft::WRL::Callback<StartHandler>(
-            [captureSession = session, running = false](TextureStream*, IUnknown*) mutable -> HRESULT {
-                if (running) return S_OK;
-                try { captureSession.StartCapture(); }
-                catch (...) { return to_hresult(); }
-                running = true;
-                return S_OK;
-            });
-        check_hresult(stream->add_StartRequested(handler.Get(), &token));
+        captureDevice = inspectable.as<IDirect3DDevice>();
         // WebView2 requires presentation on its owning STA. The capture
         // thread posts only a notification and never touches the stream.
         WNDCLASSW wc{};
@@ -135,10 +137,98 @@ struct PreviewStream {
             HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
         if (!dispatcher) throw_last_error();
         SetWindowLongPtrW(dispatcher, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-        subscription = pool.FrameArrived(auto_revoke, [window = dispatcher](auto&&, auto&&) {
-            PostMessageW(window, WM_APP, 0, 0);
-        });
+        switchCapture(initialNative);
+        auto handler = Microsoft::WRL::Callback<StartHandler>(
+            [window = dispatcher](TextureStream*, IUnknown*) -> HRESULT {
+                return PostMessageW(window, WM_APP + 1, 0, 0) ? S_OK : E_FAIL;
+            });
+        check_hresult(stream->add_StartRequested(handler.Get(), &token));
+    }
 
+    void closeCapture() {
+        subscription.revoke();
+        auto oldSession = std::exchange(session, nullptr);
+        auto oldPool = std::exchange(pool, nullptr);
+        if (oldSession) oldSession.Close();
+        if (oldPool) oldPool.Close();
+        pending->store(false);
+    }
+
+    void switchCapture(bool useNative) {
+        check_hresult(failure);
+        if (!useNative && session && !native && GetParent(child) == host.window) return;
+        closeCapture();
+        stage = "switch capture host";
+        native = useNative;
+        snapshot = nullptr;
+        processor = nullptr;
+        formats = nullptr;
+        if (native) {
+            host.restore();
+            return;
+        }
+        host.attach(child);
+        stage = "capture";
+        auto capture = get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        GraphicsCaptureItem item{nullptr};
+        check_hresult(capture->CreateForWindow(host.window,
+            guid_of<GraphicsCaptureItem>(), put_abi(item)));
+        pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            captureDevice, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, item.Size());
+        session = pool.CreateCaptureSession(item);
+        if (auto cursor = session.try_as<IGraphicsCaptureSession2>())
+            cursor.IsCursorCaptureEnabled(false);
+        if (auto rate = session.try_as<IGraphicsCaptureSession5>())
+            rate.MinUpdateInterval(std::chrono::milliseconds(1));
+        // One notification drains the pool. Don't queue work for every captured frame.
+        subscription = pool.FrameArrived(auto_revoke, [window = dispatcher, queued = pending](auto&&, auto&&) {
+            if (!queued->exchange(true) && !PostMessageW(window, WM_APP, 0, 0))
+                queued->store(false);
+        });
+        if (started) session.StartCapture();
+    }
+
+    void resize() {
+        check_hresult(failure);
+        if (native || !host.window || GetAncestor(child, GA_ROOT) != host.window)
+            throw hresult_error(E_UNEXPECTED);
+        RECT bounds{};
+        if (!GetClientRect(host.child, &bounds)) throw_last_error();
+        const int w = bounds.right, h = bounds.bottom;
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) throw hresult_invalid_argument();
+        if (host.width == UINT(w) && host.height == UINT(h)) return;
+        const int left = GetSystemMetrics(SM_XVIRTUALSCREEN) - w - 64;
+        if (!SetWindowPos(host.window, nullptr, left, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER))
+            throw_last_error();
+        pool.Recreate(captureDevice, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, {w, h});
+        host.width = w;
+        host.height = h;
+        processor = nullptr;
+        formats = nullptr;
+    }
+
+    // The JPEG decoder runs on a worker. Only the STA uploads and presents.
+    void upload(const BYTE* pixels, UINT w, UINT h) {
+        if (!native || !started) return;
+        check_hresult(failure);
+        RECT bounds{};
+        if (!GetClientRect(child, &bounds) || bounds.right != int(w) || bounds.bottom != int(h)) return;
+        if (!snapshot || host.width != w || host.height != h) {
+            snapshot = nullptr;
+            processor = nullptr;
+            formats = nullptr;
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = w;
+            desc.Height = h;
+            desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            check_hresult(device.gpu->CreateTexture2D(&desc, nullptr, snapshot.put()));
+            host.width = w;
+            host.height = h;
+        }
+        device.ctx->UpdateSubresource(snapshot.get(), 0, nullptr, pixels, w * 4, 0);
+        present(snapshot.get());
     }
 
     void submit() {
@@ -150,25 +240,44 @@ struct PreviewStream {
             if (!recent) break;
             frame = std::move(recent);
         }
+        auto size = frame.ContentSize();
+        if (size.Width != int(host.width) || size.Height != int(host.height)) return;
         auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         com_ptr<ID3D11Texture2D> source;
         check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D), source.put_void()));
+        present(source.get());
+    }
+
+    void present(ID3D11Texture2D* source) {
+        const UINT width = (host.width + 1) & ~1u, height = (host.height + 1) & ~1u;
         com_ptr<Texture> texture;
-        stage = "available";
-        auto hr = stream->GetAvailableTexture(texture.put());
-        if (hr == HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS)) {
-            // A slow consumer can temporarily hold all buffers. Drop the frame.
-            if (allocated >= 6) return;
-            stage = "allocate";
-            check_hresult(stream->CreateTexture((host.width + 1) & ~1u, (host.height + 1) & ~1u, texture.put()));
-            ++allocated;
-        } else check_hresult(hr);
-        stage = "resource";
-        com_ptr<IUnknown> resource;
-        check_hresult(texture->get_Resource(resource.put()));
-        auto target = resource.as<ID3D11Texture2D>();
+        com_ptr<ID3D11Texture2D> target;
+        // Retire old buffers only once the browser has returned them.
+        const unsigned maxRetirements = allocated;
+        for (unsigned retired = 0; ; ++retired) {
+            stage = "available";
+            auto hr = stream->GetAvailableTexture(texture.put());
+            if (hr == HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS)) {
+                // A slow consumer can temporarily hold all buffers. Drop the frame.
+                if (allocated >= 6) return;
+                stage = "allocate";
+                check_hresult(stream->CreateTexture(width, height, texture.put()));
+                ++allocated;
+            } else check_hresult(hr);
+            stage = "resource";
+            com_ptr<IUnknown> resource;
+            check_hresult(texture->get_Resource(resource.put()));
+            target = resource.as<ID3D11Texture2D>();
+            D3D11_TEXTURE2D_DESC desc{};
+            target->GetDesc(&desc);
+            if (desc.Width == width && desc.Height == height) break;
+            if (retired >= maxRetirements || !allocated) throw hresult_error(E_UNEXPECTED);
+            check_hresult(stream->CloseTexture(texture.get()));
+            texture = nullptr;
+            --allocated;
+        }
         stage = "convert";
-        convert(source.get(), target.get());
+        convert(source, target.get());
         stage = "present";
         check_hresult(stream->PresentTexture(texture.get()));
     }
@@ -203,6 +312,7 @@ struct PreviewStream {
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
         in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         com_ptr<ID3D11VideoProcessorInputView> input;
+        stage = "input";
         check_hresult(video->CreateVideoProcessorInputView(source, formats.get(), &in, input.put()));
         D3D11_VIDEO_PROCESSOR_STREAM v{};
         v.Enable = TRUE;
@@ -219,31 +329,46 @@ struct PreviewStream {
     }
 
     ~PreviewStream() {
-        subscription.revoke();
+        try { closeCapture(); } catch (...) {}
         if (dispatcher) DestroyWindow(dispatcher);
         if (stream) {
             stream->remove_StartRequested(token);
             stream->Stop();
         }
-        try {
-            if (session) session.Close();
-            if (pool) pool.Close();
-        } catch (...) {}
     }
 };
 
 // Rust owns each stream on the WebView2 UI thread.
 extern "C" HRESULT fabric_texture_open(HWND source, IUnknown* env, LPCWSTR id, LPCWSTR origin,
-                                       PreviewStream** result, const char** stage) noexcept {
+                                       int native, PreviewStream** result, const char** stage) noexcept {
     std::unique_ptr<PreviewStream> preview;
     try {
         preview = std::make_unique<PreviewStream>();
-        preview->init(source, env, id, origin);
+        preview->init(source, env, id, origin, native != 0);
         *result = preview.release();
         return S_OK;
     } catch (...) {
         *stage = preview ? preview->stage : "D3D11";
         return to_hresult();
+    }
+}
+
+extern "C" HRESULT fabric_texture_update(PreviewStream* stream, int mode) noexcept {
+    try {
+        if (mode == 2) stream->resize();
+        else stream->switchCapture(mode == 1);
+        return S_OK;
+    } catch (...) { return to_hresult(); }
+}
+
+extern "C" HRESULT fabric_texture_upload(PreviewStream* stream, const BYTE* pixels, UINT w, UINT h) noexcept {
+    try {
+        stream->upload(pixels, w, h);
+        return S_OK;
+    } catch (...) {
+        stream->failure = to_hresult();
+        stream->stream->Stop();
+        return stream->failure;
     }
 }
 

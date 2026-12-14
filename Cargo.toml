@@ -1,6 +1,6 @@
 [package]
 name = "tauri-plugin-webview-fabric"
-version = "0.3.1"
+version = "0.3.2"
 license = "MIT"
 edition = "2024"
 links = "tauri-plugin-webview-fabric"
@@ -28,6 +28,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_System_Com",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",

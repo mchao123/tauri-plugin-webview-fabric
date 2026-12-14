@@ -1,4 +1,4 @@
-﻿# WebView Fabric
+# WebView Fabric
 
 [![crates.io 版本](https://img.shields.io/crates/v/tauri-plugin-webview-fabric)](https://crates.io/crates/tauri-plugin-webview-fabric)
 [![npm 版本](https://img.shields.io/npm/v/tauri-plugin-webview-fabric)](https://www.npmjs.com/package/tauri-plugin-webview-fabric)
@@ -7,7 +7,7 @@
 
 把 Tauri 原生子 WebView 挂到 DOM 容器中，在网页上方显示应用自己的菜单和弹窗，还能把正在运行的页面移到另一个窗口。
 
-**0.3.1 新版** 支持通过 Rust 或 TypeScript 按名称查询 Cookie，列出、写入或删除当前 URL 的 Cookie，也可以清空已打开配置的 Cookie 并保留本地存储。每项操作均需单独授权。
+**0.3.2 修复** 遮挡出现和消失时，共享纹理预览沿用同一条视频轨道，减少切换闪烁，并修复原生 WebView 仍盖住弹层的问题。
 
 **0.3.0 新版** 默认在遮挡时优先使用 GPU 共享纹理，不支持时自动回退到 JPEG。升级时请同时更新 npm 和 Rust 包。每次获取页面都会返回独立句柄，比较页面身份请使用 `id` 和 `generation`。
 
@@ -99,7 +99,9 @@ const mount = await page.mount(element, {
 });
 ```
 
-指定 `displayMode: "auto"` 时，无遮挡就使用原生 WebView，遮挡或裁剪时才启用预览后端。需要持续预览时使用 `displayMode: "preview"`。
+指定 `displayMode: "auto"` 时，无遮挡就显示原生 WebView。启用共享纹理后，插件复用 Canvas 预览的 WebView2 截图接口，只截取子 WebView，在后台解码 JPEG 并上传到同一条纹理流。目标为 15 FPS，处理较慢时跳过错过的更新。选择 `previewBackend: "jpeg"` 可关闭原生显示期间的截图。
+
+遮挡或裁剪时，插件将子 WebView 移到离屏窗口，切换捕获源并解除 15 FPS 限制。正常切换保留同一视频轨道，隐藏或卸载会释放流。原生捕获不可用时，进入预览再尝试启动离屏捕获。需要持续预览时使用 `displayMode: "preview"`。
 
 - `auto`（默认）优先共享纹理，接口不可用、启动失败或视频轨道结束时回退到 JPEG。
 - `texture` 强制共享纹理，失败时报告 `TEXTURE_UNAVAILABLE`，不会切换到 JPEG。
@@ -122,8 +124,8 @@ const mount = await page.mount(element, {
 在 Tauri 应用根目录安装前端和 Rust 两个包。
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.1
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3.1
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.2
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3.2
 ```
 
 本地开发时，先在插件目录执行 `npm ci`，再用本地目录安装 npm 依赖，并在 `src-tauri/Cargo.toml` 中通过 `path` 引用插件。

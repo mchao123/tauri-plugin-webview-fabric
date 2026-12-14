@@ -178,7 +178,9 @@ export class Surface {
     private readonly backend: PreviewBackend = "auto",
   ) {}
   private texture?: TexturePreview;
+  private video?: HTMLVideoElement;
   private textureFailed = false;
+  private nativeCaptureFailed = false;
   activeBackend: "jpeg" | "texture" | null = null;
   ready?: Promise<void>;
   private invoke<T = void>(command: string, args: Record<string, unknown>) {
@@ -472,8 +474,10 @@ export class Surface {
   }
 
   private clearPreview() {
-    this.texture?.dispose();
-    this.texture = undefined;
+    if (this.closing || this.presentation === "hidden") {
+      this.texture?.dispose();
+      this.texture = undefined;
+    }
     this.activeBackend = null;
     this.textureFailed = false;
     if (!this._isDestroyed && this.preview) {
@@ -1091,6 +1095,8 @@ export class Surface {
 
   private pending?: Promise<void>;
   private updateBounds() {
+    if (this.pending && this.texture && this.container)
+      this.positionPreview(this.texture.video, this.container, this.container.getBoundingClientRect());
     void this.sync().catch((e) => {
       if (!this.closing) this.report(e);
     });
@@ -1134,10 +1140,34 @@ export class Surface {
           container.getBoundingClientRect(),
         );
       const preview = layout.presentation === "preview";
+      const native = layout.presentation === "native";
       const size = [layout.width, layout.height, window.devicePixelRatio].join("/");
-      if (preview && this.texture?.size === size && !this.textureFailed) {
-        this.positionPreview(this.texture.video, container, container.getBoundingClientRect());
-        continue;
+      const wantsTexture = (preview || (native && !this.nativeCaptureFailed)) && this.backend !== "jpeg" &&
+        !this.textureFailed && textureAvailable();
+      if (wantsTexture && this.texture) {
+        const current = this.texture;
+        this.positionPreview(current.video, container, container.getBoundingClientRect());
+        const switching = this.presentation !== layout.presentation;
+        if (!switching && preview && !current.shouldResize(size, () => this.updateBounds())) continue;
+        try {
+          await this.invoke("apply_presentation", {
+            id: this.id, layout: { ...layout, texture: true }, reuseTexture: true,
+          });
+          if (this.closing) return;
+          current.resized(size);
+          if (switching) {
+            this.presentation = layout.presentation;
+            this.setForwardingListeners(preview);
+            if (native) {
+              this.nativeCaptureFailed = false;
+              this.clearPreview();
+            } else this.activeBackend = "texture";
+          }
+          continue;
+        } catch (error) {
+          if (this.closing || this.texture !== current) return;
+          if (!(error instanceof WebviewError) || error.code !== "TEXTURE_UNAVAILABLE") throw error;
+        }
       }
       this.texture?.dispose();
       this.texture = undefined;
@@ -1153,32 +1183,42 @@ export class Surface {
         if (this.previewLayer) this.previewLayer.style.pointerEvents = "none";
         throw new WebviewError("TEXTURE_UNAVAILABLE", error ? String(error) : undefined);
       };
-      if (preview && this.backend !== "jpeg" && !this.textureFailed && textureAvailable()) {
+      if (wantsTexture) {
         try {
           const id = await apply(true);
           if (this.closing) return;
           if (!id || !this.previewLayer) throw new WebviewError("TEXTURE_UNAVAILABLE");
-          const texture = this.texture = new TexturePreview(size);
+          if (!this.video) {
+            this.video = document.createElement("video");
+            // Keep any fallback canvas on top until the first texture frame arrives.
+            this.previewLayer.prepend(this.video);
+          }
+          const texture = this.texture = new TexturePreview(size, this.video);
           this.positionPreview(texture.video, container, container.getBoundingClientRect());
-          this.previewLayer.append(texture.video);
-          await texture.connect(id, () => {
+          const lost = () => {
             if (this.closing || this.texture !== texture) return;
-            this.textureFailed = true;
+            if (this.presentation === "native") this.nativeCaptureFailed = true;
+            else this.textureFailed = true;
             this.updateBounds();
-          });
+          };
+          const connected = texture.connect(id, lost);
+          // A minimized native window can have no frames. Never block an occlusion on it.
+          if (preview) await connected;
+          else void connected.catch(lost);
           if (this.closing) return;
           this.preview?.remove();
           this.preview = null;
-          this.activeBackend = "texture";
+          this.activeBackend = preview ? "texture" : null;
         } catch (error) {
           if (this.closing) return;
           this.texture?.dispose();
           this.texture = undefined;
           if (error instanceof WebviewError && error.code !== "TEXTURE_UNAVAILABLE") throw error;
-          this.textureFailed = true;
-          if (this.backend === "texture") return unavailable(error);
+          if (native) this.nativeCaptureFailed = true;
+          else this.textureFailed = true;
+          if (preview && this.backend === "texture") return unavailable(error);
           await apply(false);
-          this.activeBackend = "jpeg";
+          if (preview) this.activeBackend = "jpeg";
         }
       } else {
         if (preview && this.backend === "texture") return unavailable();
@@ -1189,6 +1229,7 @@ export class Surface {
       if (this.presentation !== layout.presentation) {
         this.presentation = layout.presentation;
         this.setForwardingListeners(this.presentation === "preview");
+        if (this.presentation === "hidden") this.nativeCaptureFailed = false;
         if (this.presentation !== "preview") this.clearPreview();
         else this.nextPreviewAt = 0;
       }
@@ -1200,6 +1241,7 @@ export class Surface {
     document.removeEventListener("visibilitychange", this.visibility);
     this.resizeObserver?.disconnect();
     this.stopAutoUpdate();
+    this.video = undefined;
     this.restoreIsolation?.();
     if (this.container) this.restoreContainerPosition(this.container);
     this.container = null;

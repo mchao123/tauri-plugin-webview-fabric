@@ -36,6 +36,60 @@ async fn observe_frames(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn child_state(app: tauri::AppHandle) -> Result<(bool, bool), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GWL_EXSTYLE, GetAncestor, GetWindowLongW, WS_EX_LAYERED,
+    };
+    let child = children(app.clone()).pop().ok_or("missing child")?;
+    let host = app.get_window("testhost").unwrap().hwnd().unwrap().0 as usize;
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
+    app.get_webview(&child)
+        .ok_or("missing view")?
+        .with_webview(move |view| unsafe {
+            let mut hwnd = Default::default();
+            view.controller().ParentWindow(&mut hwnd).unwrap();
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let layered = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0;
+            let _ = tx.try_send((root.0 as usize == host, layered));
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv().await.ok_or("view closed".into())
+}
+
+// Sample the actual desktop at the test overlay, including the DirectComposition target.
+#[tauri::command]
+fn overlay_pixel(app: tauri::AppHandle, beside: Option<bool>) -> Result<[u8; 3], String> {
+    use windows::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC},
+    };
+    let host = app.get_window("testhost").ok_or("missing host")?;
+    let scale = host.scale_factor().map_err(|e| e.to_string())?;
+    let hwnd = host.hwnd().map_err(|e| e.to_string())?;
+    let mut point = POINT {
+        x: (if beside == Some(true) { 150. } else { 85. } * scale).round() as i32,
+        y: (105. * scale).round() as i32,
+    };
+    unsafe {
+        ClientToScreen(hwnd, &mut point)
+            .ok()
+            .map_err(|e| e.to_string())?;
+        let dc = GetDC(None);
+        let color = GetPixel(dc, point.x, point.y).0;
+        ReleaseDC(None, dc);
+        if color == u32::MAX {
+            return Err("desktop pixel unavailable".into());
+        }
+        Ok([color as u8, (color >> 8) as u8, (color >> 16) as u8])
+    }
+}
+
+#[tauri::command]
+fn show_test_window(app: tauri::AppHandle) {
+    app.get_window("testhost").unwrap().show().unwrap();
+}
+
+#[tauri::command]
 fn frame_count() -> usize {
     CAPTURES.load(Ordering::Relaxed)
 }
@@ -165,6 +219,9 @@ fn main() {
         .plugin(tauri_plugin_webview_fabric::init())
         .invoke_handler(tauri::generate_handler![
             finish,
+            show_test_window,
+            child_state,
+            overlay_pixel,
             observe_frames,
             frame_count,
             custom_storage_released,
