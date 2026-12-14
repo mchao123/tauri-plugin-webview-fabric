@@ -72,20 +72,16 @@ document.querySelector("#toggle")!.addEventListener("click", () => {
 
 Automatic detection uses `IntersectionObserver` and can take about 100 ms. For an animated dialog, call `await mount.setDisplayMode("preview")` before opening it and `await mount.setDisplayMode("auto")` after closing it. Check `mount.presentation` for `native`, `preview` or `hidden`.
 
-## Install locally
+## Installation
 
-These paths assume sibling checkouts and the current directory name. Run `npm ci` in the plugin directory, then install the frontend package in your app.
+From the Tauri app root, install both packages.
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 ../tauri-plugin-webview-mount
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.1.0
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.1
 ```
 
-Add the Rust dependency to `src-tauri/Cargo.toml`.
-
-```toml
-[dependencies]
-tauri-plugin-webview-fabric = { path = "../../tauri-plugin-webview-mount" }
-```
+For local development, run `npm ci` in the plugin checkout. Use its directory as the npm dependency and a Cargo path dependency in `src-tauri/Cargo.toml`.
 
 Register `.plugin(tauri_plugin_webview_fabric::init())` on your Tauri builder. Grant the default capability only to trusted local WebViews. It allows them to inspect, navigate and close **all** managed pages. Replace the example labels with your own.
 

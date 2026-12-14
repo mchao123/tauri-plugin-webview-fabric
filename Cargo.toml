@@ -5,7 +5,8 @@ license = "MIT"
 edition = "2024"
 links = "tauri-plugin-webview-fabric"
 description = "Manage shared child webviews across Tauri windows"
-exclude = ["node_modules", "dist"]
+repository = "https://github.com/mchao123/tauri-plugin-webview-fabric"
+include = ["/src/**", "/permissions/**", "/build.rs", "/LICENSE", "/README*.md", "/docs/github-overlay.png"]
 
 [build-dependencies]
 tauri-plugin = { version = "2", features = ["build"] }

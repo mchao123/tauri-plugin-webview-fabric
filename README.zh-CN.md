@@ -72,20 +72,16 @@ document.querySelector("#toggle")!.addEventListener("click", () => {
 
 自动遮挡检测使用 `IntersectionObserver`，约有 100 ms 延迟。带动画的弹窗可以在打开前调用 `await mount.setDisplayMode("preview")`，关闭后调用 `await mount.setDisplayMode("auto")`。通过 `mount.presentation` 查看当前展示状态 `native`、`preview` 或 `hidden`。
 
-## 本地接入
+## 安装与接入
 
-先在插件目录运行 `npm ci`。以下路径沿用当前仓库目录名，安装后用新包名导入。
+在 Tauri 应用根目录安装前端和 Rust 两个包。
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 ../tauri-plugin-webview-mount
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.1.0
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.1
 ```
 
-在应用的 `src-tauri/Cargo.toml` 中添加依赖。
-
-```toml
-[dependencies]
-tauri-plugin-webview-fabric = { path = "../../tauri-plugin-webview-mount" }
-```
+本地开发时，先在插件目录执行 `npm ci`，再用本地目录安装 npm 依赖，并在 `src-tauri/Cargo.toml` 中通过 `path` 引用插件。
 
 在 Builder 注册 `.plugin(tauri_plugin_webview_fabric::init())`。默认权限允许查询、控制和关闭进程中的所有页面，只授权可信本地 WebView。将示例标签换成实际标签。
 

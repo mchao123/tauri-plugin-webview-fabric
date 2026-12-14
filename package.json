@@ -2,6 +2,15 @@
   "name": "tauri-plugin-webview-fabric",
   "version": "0.1.0",
   "license": "MIT",
+  "description": "Manage shared child webviews across Tauri windows",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mchao123/tauri-plugin-webview-fabric.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "type": "module",
   "exports": "./dist/index.js",
   "types": "./dist/index.d.ts",
