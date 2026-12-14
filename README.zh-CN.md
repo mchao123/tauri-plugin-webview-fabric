@@ -7,6 +7,8 @@
 
 把 Tauri 原生子 WebView 挂到 DOM 容器中，在网页上方显示应用自己的菜单和弹窗，还能把正在运行的页面移到另一个窗口。
 
+**0.3.0 新版** 默认在遮挡时优先使用 GPU 共享纹理，不支持时自动回退到 JPEG。升级时请同时更新 npm 和 Rust 包。每次获取页面都会返回独立句柄，比较页面身份请使用 `id` 和 `generation`。
+
 ![圆角 WebView 显示 GitHub 上的 Tauri 仓库，外层 DOM 面板一半覆盖网页，另一半伸出右边界。](./docs/github-overlay.png)
 
 _Windows WebView2 实拍。圆角区域是加载 GitHub 的子 WebView，浮动面板来自外层页面。_
@@ -91,7 +93,7 @@ document.querySelector("#toggle")!.addEventListener("click", () => {
 ```ts
 const mount = await page.mount(element, {
   displayMode: "auto",
-  previewBackend: "texture",
+  previewBackend: "auto",
 });
 ```
 
@@ -107,13 +109,19 @@ const mount = await page.mount(element, {
 
 支持纹理的构建会在插件 `init()` 时检查进程环境变量 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`。只有变量未设置时才写入 `--enable-features=msWebView2TextureStream`，影响进程中随后创建的 WebView2 环境。已有自定义参数的应用需在创建第一个 WebView2 环境前自行合并此开关。
 
+#### 共享纹理实测
+
+在 Windows 11、WebView2 159.0.4402.55、165 Hz 显示器上，以 Release 构建测试 1920 × 1080 预览。连续变色和密集文字上的移动渐变条各测 5 秒，接收端分别记录到 164.77 和 164.78 FPS。静止 2 秒内没有新帧。
+
+这里统计的是接收端的 `requestVideoFrameCallback` 回调。实际结果受硬件和页面内容影响。在仓库根目录运行 `npm run test:desktop -- --texture-stream --release` 可复测。
+
 ## 安装与接入
 
 在 Tauri 应用根目录安装前端和 Rust 两个包。
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.2.0
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.2
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.0
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3
 ```
 
 本地开发时，先在插件目录执行 `npm ci`，再用本地目录安装 npm 依赖，并在 `src-tauri/Cargo.toml` 中通过 `path` 引用插件。

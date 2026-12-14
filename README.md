@@ -7,6 +7,8 @@ English · [简体中文](./README.zh-CN.md)
 
 Mount a native Tauri child WebView in a DOM element, draw app UI over it, and move the same running page between windows.
 
+**New in 0.3.0** — Covered views now prefer GPU shared textures and fall back to JPEG automatically. Upgrade the npm package and Rust crate together. Each lookup returns an independent handle, so compare `id` and `generation` to identify the same page.
+
 ![A rounded WebView showing the Tauri repository on GitHub. Half of a panel from the parent DOM covers the WebView and half extends beyond its right edge.](./docs/github-overlay.png)
 
 _Captured on Windows with WebView2. The rounded GitHub view is a child WebView. The floating panel belongs to the parent document._
@@ -91,7 +93,7 @@ Automatic detection uses `IntersectionObserver` and can take about 100 ms. For a
 ```ts
 const mount = await page.mount(element, {
   displayMode: "auto",
-  previewBackend: "texture",
+  previewBackend: "auto",
 });
 ```
 
@@ -107,13 +109,19 @@ Shared textures require Windows Graphics Capture, D3D11 video processing and the
 
 In texture-enabled builds, plugin `init()` sets the process-wide `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` to `--enable-features=msWebView2TextureStream` only when unset. This affects subsequent WebView2 environments in the process. Apps with custom arguments must merge the feature switch before creating the first WebView2 environment.
 
+#### Shared texture benchmark
+
+On Windows 11 with WebView2 159.0.4402.55 and a 165 Hz display, a release build rendered a 1920 × 1080 preview. The receiver recorded 164.77 FPS for changing colors and 164.78 FPS for a gradient moving over dense text, each measured for five seconds. No new frames arrived during two seconds of inactivity.
+
+These figures count receiver-side `requestVideoFrameCallback` callbacks. Results depend on hardware and page content. Run `npm run test:desktop -- --texture-stream --release` from the repository root to reproduce the test.
+
 ## Installation
 
 From the Tauri app root, install both packages.
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.2.0
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.2
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.0
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3
 ```
 
 For local development, run `npm ci` in the plugin checkout. Use its directory as the npm dependency and a Cargo path dependency in `src-tauri/Cargo.toml`.
