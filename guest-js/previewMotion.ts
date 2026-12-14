@@ -30,8 +30,8 @@ export class PreviewQuality {
     // Measure frame age, not the interval between changes on a static page.
     if (now - this.lastFrame > 500) this.slowFrames = 0;
     this.lastFrame = now;
-    this.slowFrames = capturedAt > 0 && now - capturedAt > 65 ? this.slowFrames + 1 : 0;
-    if (this.slowFrames >= 3) this.backOff(now);
+    this.slowFrames = capturedAt > 0 && now - capturedAt > 30 ? this.slowFrames + 1 : 0;
+    if (this.slowFrames >= 5) this.backOff(now);
   }
 
   backOff(now: number, duration = 15000) {
@@ -49,6 +49,12 @@ type DecodedFrame = {
   planar: boolean;
 };
 
+type DirectFrame = Pick<DecodedFrame, "image" | "width" | "height">;
+
+function coversTarget(width: number, height: number, targetWidth: number, targetHeight: number) {
+  return width >= targetWidth - 1 && height >= targetHeight - 1;
+}
+
 // Compare consecutive stream frames at their encoded size. A separate native-size
 // background shows through wherever the motion canvas has been cleared.
 export class PreviewMotion {
@@ -64,8 +70,9 @@ export class PreviewMotion {
   private lastChange = 0;
   private lastDraw = 0;
   private lastDetail = 0;
+  private detailInterval = DETAIL_INTERVAL_MS;
   private retryAt = 0;
-  private detailPending = false;
+  private detailPending = 0;
   private detail?: HTMLCanvasElement;
 
   constructor(readonly canvas: HTMLCanvasElement) {
@@ -73,18 +80,19 @@ export class PreviewMotion {
   }
 
   dispose() {
+    this.detailPending = 0;
     this.detail?.remove();
     this.detail = undefined;
   }
 
-  detailCutoff(now: number, width: number, height: number) {
+  detailCutoff(now: number, width: number, height: number, pending = false) {
     if (!this.lastChange || this.detailPending || now < this.retryAt) return 0;
-    if (this.canvas.width >= width - 1 && this.canvas.height >= height - 1) return 0;
+    if (coversTarget(this.canvas.width, this.canvas.height, width, height)) return 0;
     // Give a trailing compositor frame one more refresh on large viewports.
-    const idle = now - this.lastDraw >= (width * height > 4_000_000 ? LARGE_SETTLE_MS : SETTLE_MS);
-    if (!idle && now - this.lastDetail < DETAIL_INTERVAL_MS) return 0;
+    const idle = !pending && now - this.lastDraw >= (width * height > 4_000_000 ? LARGE_SETTLE_MS : SETTLE_MS);
+    if (!idle && now - this.lastDetail < this.detailInterval) return 0;
     if (!idle && !this.changedAt.some(t => t > 0 && now - t >= PARTIAL_SETTLE_MS)) return 0;
-    this.detailPending = true;
+    this.detailPending = now;
     this.lastDetail = now;
     // Capture can run while a tile is settling. The frame is safe to show
     // for every tile that has not changed since the request was issued.
@@ -92,11 +100,16 @@ export class PreviewMotion {
   }
 
   finishDetail(bitmap: ImageBitmap | undefined, cutoff: number) {
-    this.detailPending = false;
+    // A resize or a switch to direct drawing invalidates outstanding snapshots.
+    if (this.detailPending !== cutoff) return;
+    this.detailPending = 0;
     if (!bitmap) {
       this.retryAt = performance.now() + DETAIL_INTERVAL_MS;
       return;
     }
+    // Limit the time spent on expensive background snapshots during motion.
+    // The final, idle refresh bypasses this interval.
+    this.detailInterval = Math.min(400, Math.max(DETAIL_INTERVAL_MS, (performance.now() - cutoff) * 6));
     const detail = this.detail ??= document.createElement("canvas");
     if (!detail.parentNode) {
       detail.style.cssText = this.canvas.style.cssText;
@@ -118,16 +131,24 @@ export class PreviewMotion {
       this.lastChange = 0;
       return;
     }
-    const columns = this.columns;
-    for (let i = 0; i < this.changedAt.length; i++) {
-      if (this.changedAt[i] && this.changedAt[i] <= cutoff) {
-        this.context.clearRect((i % columns) * TILE, Math.floor(i / columns) * TILE, TILE, TILE);
-        this.changedAt[i] = 0;
+    // Clear each settled run with a single canvas command.
+    const { columns, rows, changedAt } = this;
+    for (let row = 0; row < rows; row++) {
+      let start = -1;
+      for (let col = 0; col <= columns; col++) {
+        const i = row * columns + col;
+        if (col < columns && changedAt[i] && changedAt[i] <= cutoff) {
+          if (start < 0) start = col;
+          changedAt[i] = 0;
+        } else if (start >= 0) {
+          this.context.clearRect(start * TILE, row * TILE, (col - start) * TILE, TILE);
+          start = -1;
+        }
       }
     }
   }
 
-  async decode(bytes: Uint8Array<ArrayBuffer>): Promise<DecodedFrame> {
+  async decode(bytes: Uint8Array<ArrayBuffer>, targetWidth: number, targetHeight: number): Promise<DecodedFrame | DirectFrame> {
     // WebCodecs exposes decoded pixels directly, avoiding a second 4K canvas
     // and synchronous readback. Other engines can use the bitmap path.
     if (this.useDecoder && bytes[0] === 0xff) {
@@ -137,6 +158,9 @@ export class PreviewMotion {
         decoder = new ImageDecoder({ type: "image/jpeg", data: bytes });
         image = (await decoder.decode()).image;
         const { displayWidth: width, displayHeight: height } = image;
+        // Tile history only serves the high-resolution background. At native
+        // size the decoded frame can go straight to the visible canvas.
+        if (coversTarget(width, height, targetWidth, targetHeight)) return { image, width, height };
         // Compare four samples per word. Odd sizes and non-I420 decoders
         // use packed RGBA so we never mistake row padding for image data.
         const planar = image.format === "I420" && width % 8 === 0 && height % 2 === 0;
@@ -163,6 +187,7 @@ export class PreviewMotion {
     }
     const image = await createImageBitmap(new Blob([bytes]));
     const { width, height } = image;
+    if (coversTarget(width, height, targetWidth, targetHeight)) return { image, width, height };
     try {
       const buffer = this.buffer ??= document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
       if (buffer.canvas.width !== width) buffer.canvas.width = width;
@@ -176,9 +201,21 @@ export class PreviewMotion {
     }
   }
 
-  draw(frame: DecodedFrame, capturedAt: number): boolean {
-    const { image: bitmap, width, height, pixels, planar } = frame;
+  draw(frame: DecodedFrame | DirectFrame, capturedAt: number): boolean {
+    const { image: bitmap, width, height } = frame;
     const { canvas, context } = this;
+    if (!("pixels" in frame)) {
+      if (this.previous) {
+        this.dispose();
+        this.previous = this.spare = undefined;
+        this.lastChange = 0;
+      }
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      context.drawImage(bitmap, 0, 0);
+      return true;
+    }
+    const { pixels, planar } = frame;
     const drawnAt = performance.now();
     const now = capturedAt > 0 && capturedAt <= drawnAt && drawnAt - capturedAt < 1000 ? capturedAt : drawnAt;
     if (!this.previous || canvas.width !== width || canvas.height !== height || planar !== this.planar) {
@@ -203,7 +240,7 @@ export class PreviewMotion {
     }
 
     const { columns, rows } = this;
-    const dirty = new Path2D();
+    const dirty = this.detail ? new Path2D() : undefined;
     let changed = 0;
     for (let row = 0; row < rows; row++) {
       const y = row * TILE;
@@ -220,7 +257,7 @@ export class PreviewMotion {
           // Combine adjacent dirty tiles into a single copy without scaling.
           const left = start * TILE;
           const w = Math.min(x, width) - left;
-          dirty.rect(left, y, w, bottom - y);
+          dirty?.rect(left, y, w, bottom - y);
           start = -1;
         }
       }
@@ -230,10 +267,13 @@ export class PreviewMotion {
     if (!changed) return false;
     this.lastChange = now;
     this.lastDraw = drawnAt;
-    const full = changed === rows * columns;
+    if (!dirty || changed === rows * columns) {
+      context.drawImage(bitmap, 0, 0);
+      return true;
+    }
     context.save();
     try {
-      if (!full) context.clip(dirty);
+      context.clip(dirty);
       context.drawImage(bitmap, 0, 0);
     } finally {
       context.restore();

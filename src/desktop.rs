@@ -997,7 +997,7 @@ impl Fabric {
             slot.layout.apply(&view).await?;
             // Verify the rendering path before retiring a working placement.
             if slot.layout.presentation == Presentation::Preview {
-                let frame = crate::capture::capture_preview(&view, PreviewMode::Still)
+                let frame = crate::capture::capture_snapshot(&view, PreviewMode::Still)
                     .await
                     .map_err(|message| FabricError {
                         code: "PREVIEW_FAILED",
@@ -1201,6 +1201,7 @@ async fn capture_frame(
     id: String,
     token: String,
     mode: PreviewMode,
+    native_base64: Option<bool>,
 ) -> Result<tauri::ipc::Response> {
     let f = Fabric::new(caller.app_handle());
     let entry = f.find(&id)?;
@@ -1213,13 +1214,50 @@ async fn capture_frame(
     {
         return Err(err("INACTIVE_MOUNT"));
     }
-    crate::capture::capture_preview(&v, mode)
-        .await
-        .map(tauri::ipc::Response::new)
-        .map_err(|message| FabricError {
-            code: "PREVIEW_FAILED",
-            message,
+    let failed = |message| FabricError {
+        code: "PREVIEW_FAILED",
+        message,
+    };
+    let packet = match mode {
+        PreviewMode::Stop | PreviewMode::Still => {
+            return crate::capture::capture_snapshot(&v, mode)
+                .await
+                .map(tauri::ipc::Response::new)
+                .map_err(failed);
+        }
+        PreviewMode::Detail => {
+            // Background snapshots can take several refresh periods.
+            drop(p);
+            crate::capture::capture_snapshot(&v, mode)
+                .await
+                .map_err(failed)?
+        }
+        PreviewMode::Motion | PreviewMode::Full => {
+            // Serialize stream registration with remounts, but let input, layout and
+            // the next poll proceed during frame delivery and JPEG unpacking.
+            let request = crate::capture::request_motion(&v, matches!(mode, PreviewMode::Full))
+                .await
+                .map_err(failed)?;
+            drop(p);
+            // Native browser decoding avoids unoptimized Rust loops in dev.
+            // Release builds use SIMD and keep the smaller binary IPC payload.
+            request
+                .packet(cfg!(debug_assertions) && native_base64.unwrap_or(false))
+                .await
+                .map_err(failed)?
+        }
+    };
+    let current = entry.lock().await;
+    if current.label.as_deref() != Some(v.label())
+        || !current.active().is_some_and(|slot| {
+            slot.token == token
+                && slot.client == caller.label()
+                && slot.layout.presentation == Presentation::Preview
         })
+    {
+        return Err(err("INACTIVE_MOUNT"));
+    }
+    Ok(tauri::ipc::Response::new(packet))
 }
 macro_rules! input {
     ($name:ident,$send:ident) => {

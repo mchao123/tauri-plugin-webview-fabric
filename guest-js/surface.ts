@@ -38,6 +38,10 @@ const PREVIEW_REFRESH_IDLE_MS = 32;
 const PREVIEW_REFRESH_STATIC_MS = 250;
 const PREVIEW_MOTION_MS = 160;
 const PREVIEW_MAX_PENDING = 2;
+const fromBase64 = (Uint8Array as Uint8ArrayConstructor & {
+  fromBase64?: (text: string) => Uint8Array<ArrayBuffer>;
+}).fromBase64;
+const base64Text = new TextDecoder();
 const PREVIEW_MIN_INTERVAL_MS = 10;
 const MOTION_TIMEOUT_MS = 600;
 const MOTION_RETRY_MS = 5000;
@@ -929,12 +933,15 @@ export class Surface {
       revision !== this.mountRevision ||
       !this._isObscured;
     this.pendingPreviews++;
-    this.nextPreviewAt = now + PREVIEW_MIN_INTERVAL_MS;
+    // rAF already paces active streams. A 10 ms floor skips every other
+    // refresh at 165 Hz. Keep it for idle probes and fallback screenshots.
+    this.nextPreviewAt = active && streaming ? 0 : now + PREVIEW_MIN_INTERVAL_MS;
     let bitmap: ImageBitmap | VideoFrame | undefined;
     try {
       const bytes = await this.invoke<ArrayBuffer>("capture_frame", {
         id: this.id,
         mode,
+        nativeBase64: streaming && !!fromBase64,
       });
       if (stale()) return;
       // Stream responses always contain CPU load, even when the page is idle.
@@ -955,7 +962,10 @@ export class Surface {
       const capturedAt = header
         ? header.getFloat64(1, true) - performance.timeOrigin
         : 0;
-      const frame = new Uint8Array(bytes, streaming ? 9 : 0);
+      const payload = new Uint8Array(bytes, streaming ? 9 : 0);
+      const frame = streaming && fromBase64 && payload[0] === 0x2f
+        ? fromBase64(base64Text.decode(payload))
+        : payload;
       if (samePreview(this.previewBytes, frame)) {
         this.displayedFrame = sequence;
         this.slowPreview(now);
@@ -973,9 +983,15 @@ export class Surface {
         layer.append(canvas);
         this.preview = canvas;
       }
-      if (mode === "motion") {
+      if (streaming) {
         this.motionLayer ??= new PreviewMotion(this.preview);
-        const decoded = await this.motionLayer.decode(frame);
+        const rect = this.lastRect;
+        const tiled = mode === "motion" && rect;
+        const decoded = await this.motionLayer.decode(
+          frame,
+          tiled ? Math.round(rect.width * this.lastPixelRatio) : 0,
+          tiled ? Math.round(rect.height * this.lastPixelRatio) : 0,
+        );
         bitmap = decoded.image;
         if (
           stale() ||
@@ -987,6 +1003,8 @@ export class Surface {
         if (this.motionLayer.draw(decoded, capturedAt))
           this.boostPreview(PREVIEW_MOTION_MS);
         else this.slowPreview(now);
+        if (mode === "full")
+          this.quality.painted(capturedAt, performance.now());
       } else {
         bitmap = await createImageBitmap(new Blob([frame]));
         if (
@@ -1002,8 +1020,6 @@ export class Surface {
         if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
         if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
         canvas.getContext("2d")!.drawImage(bitmap, 0, 0);
-        if (mode === "full")
-          this.quality.painted(capturedAt, performance.now());
         this.boostPreview(PREVIEW_MOTION_MS);
       }
       this.previewBytes = frame;
@@ -1017,8 +1033,8 @@ export class Surface {
     } finally {
       bitmap?.close();
       this.pendingPreviews--;
-      // Check for settled tiles after consuming the newest stream frame.
-      // A delayed animation frame must not start a full capture mid-scroll.
+      // A poll may be waiting for the next frame throughout an animation.
+      // Allow settled tiles to refresh, but don't count that wait as idle.
       const current = this.motionLayer;
       const rect = this.lastRect;
       if (
@@ -1026,7 +1042,6 @@ export class Surface {
         rect &&
         this.previewMode === "motion" &&
         !this.quality.full &&
-        !this.pendingPreviews &&
         this.previewLayer === layer &&
         this._isObscured &&
         this.previewInView
@@ -1035,6 +1050,7 @@ export class Surface {
           performance.now(),
           Math.round(rect.width * this.lastPixelRatio),
           Math.round(rect.height * this.lastPixelRatio),
+          this.pendingPreviews > 0,
         );
         if (cutoff) void this.refreshDetail(current, cutoff);
       }
