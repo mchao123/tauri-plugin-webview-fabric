@@ -1,0 +1,1244 @@
+use crate::surface::{Layout, Presentation, close_child};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, Webview, WebviewBuilder,
+    WebviewUrl, WindowEvent, ipc::Channel,
+};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
+
+#[derive(Clone, Serialize, Debug)]
+pub struct FabricError {
+    pub code: &'static str,
+    pub message: String,
+}
+impl std::fmt::Display for FabricError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for FabricError {}
+type Result<T> = std::result::Result<T, FabricError>;
+fn err(code: &'static str) -> FabricError {
+    FabricError {
+        code,
+        message: code.into(),
+    }
+}
+fn native(e: impl ToString) -> FabricError {
+    FabricError {
+        code: "NATIVE_ERROR",
+        message: e.to_string(),
+    }
+}
+impl From<String> for FabricError {
+    fn from(message: String) -> Self {
+        native(message)
+    }
+}
+fn serial() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum KeepAlive {
+    Enabled(bool),
+    Millis(u64),
+}
+impl Default for KeepAlive {
+    fn default() -> Self {
+        Self::Millis(30000)
+    }
+}
+impl KeepAlive {
+    fn delay(&self) -> Option<u64> {
+        match self {
+            Self::Enabled(true) => None,
+            Self::Enabled(false) => Some(0),
+            Self::Millis(n) => Some(*n),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageOptions {
+    pub id: String,
+    pub url: String,
+    #[serde(default)]
+    pub keep_alive: KeepAlive,
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageInfo {
+    #[serde(flatten)]
+    pub options: PageOptions,
+    pub generation: u64,
+    pub revision: u64,
+    pub state: &'static str,
+    pub current_url: String,
+    pub title: String,
+    pub loading: bool,
+    pub active: Option<String>,
+}
+#[derive(Clone)]
+struct Slot {
+    created: u64,
+    client: String,
+    window: String,
+    token: String,
+    layout: Layout,
+}
+struct Page {
+    info: PageInfo,
+    label: Option<String>,
+    history: Vec<Slot>,
+    idle: u64,
+    timer: Option<oneshot::Sender<()>>,
+}
+impl Page {
+    fn active(&self) -> Option<&Slot> {
+        self.history
+            .last()
+            .filter(|s| Some(&s.token) == self.info.active.as_ref())
+    }
+    fn view(&self, app: &AppHandle) -> Option<Webview> {
+        app.get_webview(self.label.as_ref()?)
+    }
+    fn check(&self, g: u64) -> Result<()> {
+        if self.info.generation != g || self.info.state == "closed" {
+            Err(err("PAGE_CLOSED"))
+        } else {
+            Ok(())
+        }
+    }
+    fn validate(&self, caller: &Webview, token: &str) -> Result<Webview> {
+        self.active()
+            .filter(|s| s.token == token && s.client == caller.label())
+            .and_then(|_| self.view(caller.app_handle()))
+            .ok_or(err("INACTIVE_MOUNT"))
+    }
+}
+type Entry = Arc<AsyncMutex<Page>>;
+struct Client {
+    channel: Channel<Value>,
+    hooks: Vec<String>,
+    window: String,
+}
+type Reply = (String, oneshot::Sender<Value>);
+#[derive(Default)]
+struct Registry {
+    pages: Mutex<HashMap<String, Entry>>,
+    // Hooks may read page snapshots while a mutation is waiting for their answer.
+    snapshots: Mutex<HashMap<String, PageInfo>>,
+    native_windows: Mutex<HashMap<u64, String>>,
+    clients: Mutex<std::collections::BTreeMap<String, Client>>,
+    replies: Mutex<HashMap<u64, Reply>>,
+    closing: Mutex<HashSet<String>>,
+}
+#[derive(Clone)]
+pub struct Fabric(AppHandle);
+impl Fabric {
+    pub fn new(app: &AppHandle) -> Self {
+        Self(app.clone())
+    }
+    fn reg(&self) -> tauri::State<'_, Registry> {
+        self.0.state()
+    }
+    fn find(&self, id: &str) -> Result<Entry> {
+        self.reg()
+            .pages
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or(err("PAGE_NOT_FOUND"))
+    }
+    pub async fn get(&self, id: &str) -> Result<PageInfo> {
+        self.reg()
+            .snapshots
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or(err("PAGE_NOT_FOUND"))
+    }
+    pub fn has(&self, id: &str) -> bool {
+        self.reg().snapshots.lock().unwrap().contains_key(id)
+    }
+    pub async fn list(&self) -> Vec<PageInfo> {
+        self.reg()
+            .snapshots
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect()
+    }
+    pub async fn create(&self, options: PageOptions) -> Result<PageInfo> {
+        self.insert(options, false).await
+    }
+    pub async fn get_or_create(&self, options: PageOptions) -> Result<PageInfo> {
+        self.insert(options, true).await
+    }
+    async fn insert(&self, options: PageOptions, reuse: bool) -> Result<PageInfo> {
+        if options.id.trim().is_empty() || options.id.len() > 256 {
+            return Err(err("INVALID_ID"));
+        }
+        page_url(&options.url)?;
+        {
+            let reg = self.reg();
+            let mut pages = reg.pages.lock().unwrap();
+            if pages.contains_key(&options.id) {
+                let snapshots = reg.snapshots.lock().unwrap();
+                let info = snapshots
+                    .get(&options.id)
+                    .ok_or(err("OPERATION_IN_PROGRESS"))?;
+                if !reuse {
+                    return Err(err("DUPLICATE_ID"));
+                }
+                if info.options != options {
+                    return Err(err("CONFIG_CONFLICT"));
+                }
+                Ok(info.clone())
+            } else {
+                let info = PageInfo {
+                    current_url: options.url.clone(),
+                    options,
+                    generation: serial(),
+                    revision: serial(),
+                    state: "logical",
+                    active: None,
+                    title: String::new(),
+                    loading: false,
+                };
+                let mut p = Page {
+                    info: info.clone(),
+                    history: vec![],
+                    label: None,
+                    idle: serial(),
+                    timer: None,
+                };
+                self.schedule(&mut p);
+                pages.insert(info.options.id.clone(), Arc::new(AsyncMutex::new(p)));
+                reg.snapshots
+                    .lock()
+                    .unwrap()
+                    .insert(info.options.id.clone(), info.clone());
+                drop(pages);
+                self.event("created", &info, json!({}));
+                Ok(info)
+            }
+        }
+    }
+    fn schedule(&self, p: &mut Page) {
+        let Some(ms) = p.info.options.keep_alive.delay() else {
+            return;
+        };
+        if ms == 0 && p.label.is_none() {
+            return;
+        }
+        let f = self.clone();
+        let id = p.info.options.id.clone();
+        let g = p.info.generation;
+        let idle = p.idle;
+        let (cancel, rx) = oneshot::channel();
+        p.timer = Some(cancel);
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                _=rx=>return,
+                _=tokio::time::sleep(Duration::from_millis(ms))=>{}
+            }
+            if let Ok(entry) = f.find(&id) {
+                let mut p = entry.lock().await;
+                if p.idle == idle && p.check(g).is_ok() && p.info.active.is_none() {
+                    if let Err(e) = f
+                        .before("beforeClose", &p, json!({"reason":"keepAlive"}))
+                        .await
+                    {
+                        f.event("error", &p.info, json!({"error":e}));
+                        return;
+                    }
+                    if let Err(e) = f.finish(&mut p) {
+                        f.event("error", &p.info, json!({"error":e}))
+                    }
+                }
+            }
+        });
+    }
+    fn event(&self, kind: &str, info: &PageInfo, mut data: Value) {
+        if kind != "closed" && !matches!(info.state, "moving" | "closing") {
+            let reg = self.reg();
+            let mut snapshots = reg.snapshots.lock().unwrap();
+            if let Some(stored) = snapshots.get_mut(&info.options.id)
+                && stored.generation == info.generation
+                && stored.revision <= info.revision
+            {
+                *stored = info.clone();
+            }
+        }
+        data["type"] = json!(kind);
+        data["page"] = json!(info);
+        data["pageId"] = json!(info.options.id);
+        let _ = self
+            .0
+            .emit_to(tauri::EventTarget::app(), "webview-fabric", &data);
+        let reg = self.reg();
+        let clients = reg.clients.lock().unwrap();
+        for c in clients.values() {
+            let _ = c.channel.send(data.clone());
+        }
+    }
+    async fn before(&self, kind: &str, p: &Page, extra: Value) -> Result<Option<String>> {
+        let reg = self.reg();
+        let clients: Vec<_> = reg
+            .clients
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, c)| {
+                c.hooks.iter().any(|k| k == kind)
+                    && (kind != "beforeWindowClose" || p.active().is_some_and(|s| s.client == **id))
+            })
+            .map(|(id, c)| (id.clone(), c.channel.clone()))
+            .collect();
+        let mut target = None;
+        for (client, ch) in clients {
+            let request = serial();
+            let (tx, rx) = oneshot::channel();
+            reg.replies.lock().unwrap().insert(request, (client, tx));
+            let sent=ch.send(json!({"type":kind,"page":p.info,"pageId":p.info.options.id,"request":request,"detail":extra}));
+            let reply = if sent.is_ok() {
+                tokio::time::timeout(Duration::from_secs(5), rx)
+                    .await
+                    .ok()
+                    .and_then(|v| v.ok())
+            } else {
+                None
+            };
+            reg.replies.lock().unwrap().remove(&request);
+            let v = reply.ok_or(err("HOOK_TIMEOUT"))?;
+            if v == false {
+                return Err(err("HOOK_REJECTED"));
+            }
+            if let Some(token) = v.as_str() {
+                target = Some(token.to_string())
+            }
+        }
+        Ok(target)
+    }
+    fn transition(&self, p: &Page, state: &'static str) {
+        let mut transient = p.info.clone();
+        transient.state = state;
+        self.event("stateChanged", &transient, json!({}));
+    }
+    fn finish(&self, p: &mut Page) -> Result<()> {
+        self.transition(p, "closing");
+        if let Some(view) = p.view(&self.0) {
+            close_child(view).inspect_err(|_| self.event("stateChanged", &p.info, json!({})))?
+        }
+        p.info.revision = serial();
+        p.info.state = "closed";
+        p.info.active = None;
+        p.timer = None;
+        p.idle = 0;
+        {
+            let reg = self.reg();
+            let mut pages = reg.pages.lock().unwrap();
+            reg.snapshots.lock().unwrap().remove(&p.info.options.id);
+            pages.remove(&p.info.options.id);
+            reg.native_windows
+                .lock()
+                .unwrap()
+                .remove(&p.info.generation);
+        }
+        self.event("closed", &p.info, json!({}));
+        Ok(())
+    }
+    pub async fn close(&self, id: &str) -> Result<()> {
+        let info = self.get(id).await?;
+        self.close_generation(id, info.generation).await
+    }
+    async fn close_generation(&self, id: &str, g: u64) -> Result<()> {
+        let entry = self.find(id)?;
+        let mut p = entry.lock().await;
+        p.check(g)?;
+        self.before("beforeClose", &p, json!({})).await?;
+        self.finish(&mut p)
+    }
+}
+fn page_url(url: &str) -> Result<WebviewUrl> {
+    if url.starts_with('/') && !url.starts_with("//") && !url.contains('\\') {
+        return Ok(WebviewUrl::App(url[1..].into()));
+    }
+    let u = tauri::Url::parse(url).map_err(|_| err("INVALID_URL"))?;
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(err("INVALID_URL"));
+    }
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err(err("INVALID_URL"));
+    }
+    Ok(WebviewUrl::External(u))
+}
+
+#[tauri::command]
+fn subscribe(caller: Webview, channel: Channel<Value>) {
+    caller.state::<Registry>().clients.lock().unwrap().insert(
+        caller.label().into(),
+        Client {
+            window: caller.window().label().into(),
+            channel,
+            hooks: vec![],
+        },
+    );
+}
+#[tauri::command]
+fn set_hooks(caller: Webview, hooks: Vec<String>) {
+    if let Some(c) = caller
+        .state::<Registry>()
+        .clients
+        .lock()
+        .unwrap()
+        .get_mut(caller.label())
+    {
+        c.hooks = hooks
+    }
+}
+#[tauri::command]
+fn resolve_hook(caller: Webview, request: u64, result: Value) {
+    let reg = caller.state::<Registry>();
+    let mut replies = reg.replies.lock().unwrap();
+    if replies
+        .get(&request)
+        .is_some_and(|(id, _)| id == caller.label())
+        && let Some((_, tx)) = replies.remove(&request)
+    {
+        let _ = tx.send(result);
+    }
+}
+#[tauri::command]
+async fn create_page(app: AppHandle, options: PageOptions, reuse: bool) -> Result<PageInfo> {
+    Fabric(app).insert(options, reuse).await
+}
+#[tauri::command]
+async fn get_page(app: AppHandle, id: String) -> Result<PageInfo> {
+    Fabric(app).get(&id).await
+}
+#[tauri::command]
+async fn list_pages(app: AppHandle) -> Vec<PageInfo> {
+    Fabric(app).list().await
+}
+#[tauri::command]
+async fn close_page(app: AppHandle, id: String, generation: u64) -> Result<()> {
+    Fabric(app).close_generation(&id, generation).await
+}
+
+impl Fabric {
+    fn update(&self, id: String, label: String, kind: &'static str, value: Value) {
+        let f = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let Ok(entry) = f.find(&id) else { return };
+            let mut p = entry.lock().await;
+            if p.label.as_ref() != Some(&label) || p.info.state == "closed" {
+                return;
+            }
+            match kind {
+                "title" => p.info.title = value.as_str().unwrap_or_default().into(),
+                "loading" => p.info.loading = value == true,
+                "url" => p.info.current_url = value.as_str().unwrap_or_default().into(),
+                "crashed" => p.info.state = "crashed",
+                _ => {}
+            }
+            p.info.revision = serial();
+            f.event(kind, &p.info, json!({"value":value}));
+        });
+    }
+    fn build(&self, p: &Page, window: &tauri::Window) -> Result<Webview> {
+        let label = format!("wf-{}", serial());
+        let id = p.info.options.id.clone();
+        let title_id = id.clone();
+        let builder = WebviewBuilder::new(&label, page_url(&p.info.current_url)?)
+            .focused(false)
+            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+            .on_document_title_changed(move |w, title| {
+                Self::new(w.app_handle()).update(
+                    title_id.clone(),
+                    w.label().into(),
+                    "title",
+                    json!(title),
+                )
+            })
+            .on_page_load(move |w, payload| {
+                let f = Self::new(w.app_handle());
+                f.update(
+                    id.clone(),
+                    w.label().into(),
+                    "url",
+                    json!(payload.url().as_str()),
+                );
+                f.update(
+                    id.clone(),
+                    w.label().into(),
+                    "loading",
+                    json!(matches!(
+                        payload.event(),
+                        tauri::webview::PageLoadEvent::Started
+                    )),
+                );
+            });
+        let view = window
+            .add_child(
+                builder,
+                LogicalPosition::new(-2., 0.),
+                LogicalSize::new(1., 1.),
+            )
+            .map_err(native)?;
+        let f = self.clone();
+        let id = p.info.options.id.clone();
+        view.with_webview(move |platform| unsafe {
+            if let Ok(core) = platform.controller().CoreWebView2() {
+                let source_f = f.clone();
+                let source_id = id.clone();
+                let source_label = label.clone();
+                let source =
+                    webview2_com::SourceChangedEventHandler::create(Box::new(move |core, _| {
+                        if let Some(core) = core {
+                            let mut url = windows::core::PWSTR::null();
+                            core.Source(&mut url)?;
+                            source_f.update(
+                                source_id.clone(),
+                                source_label.clone(),
+                                "url",
+                                json!(webview2_com::CoTaskMemPWSTR::from(url).to_string()),
+                            );
+                        }
+                        Ok(())
+                    }));
+                let mut token = 0;
+                let _ = core.add_SourceChanged(&source, &mut token);
+                let handler =
+                    webview2_com::ProcessFailedEventHandler::create(Box::new(move |_, _| {
+                        f.update(id.clone(), label.clone(), "crashed", Value::Null);
+                        Ok(())
+                    }));
+                let mut token = 0;
+                let _ = core.add_ProcessFailed(&handler, &mut token);
+            }
+        })
+        .inspect_err(|_| {
+            let _ = view.close();
+        })
+        .map_err(native)?;
+        Ok(view)
+    }
+    async fn place(&self, p: &mut Page, slot: Slot, replace: Option<&str>) -> Result<()> {
+        let dest = self
+            .0
+            .get_window(&slot.window)
+            .ok_or(err("WINDOW_UNAVAILABLE"))?;
+        let previous = p.active().cloned();
+        let old = p.view(&self.0);
+        let view = match &old {
+            Some(v) => v.clone(),
+            None => self.build(p, &dest)?,
+        };
+        let source = view.window();
+        let switching = source.label() != dest.label();
+        if previous.is_some() {
+            self.transition(p, "moving");
+        }
+        let result: Result<()> = async {
+            if switching {
+                Layout::hidden().apply(&view).await?;
+                view.reparent(&dest).map_err(native)?
+            }
+            slot.layout.apply(&view).await?;
+            // Verify the rendering path before retiring a working placement.
+            if slot.layout.presentation == Presentation::Preview {
+                let frame = crate::capture::capture_preview(&view, PreviewMode::Still)
+                    .await
+                    .map_err(|message| FabricError {
+                        code: "PREVIEW_FAILED",
+                        message,
+                    })?;
+                if frame.is_empty() {
+                    return Err(err("PREVIEW_FAILED"));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            self.event("stateChanged", &p.info, json!({}));
+            if old.is_none() {
+                close_child(view).map_err(|_| err("RECOVERY_FAILED"))?
+            } else {
+                if switching {
+                    view.reparent(&source).map_err(|_| err("RECOVERY_FAILED"))?
+                }
+                previous
+                    .as_ref()
+                    .map(|s| s.layout.clone())
+                    .unwrap_or_else(Layout::hidden)
+                    .apply(&view)
+                    .await
+                    .map_err(|_| err("RECOVERY_FAILED"))?;
+            }
+            return Err(e);
+        }
+        self.reg()
+            .native_windows
+            .lock()
+            .unwrap()
+            .insert(p.info.generation, slot.window.clone());
+        p.label = Some(view.label().into());
+        p.timer = None;
+        p.idle = serial();
+        p.history
+            .retain(|s| s.token != slot.token && Some(s.token.as_str()) != replace);
+        p.info.revision = serial();
+        p.info.active = Some(slot.token.clone());
+        p.info.state = "mounted";
+        p.history.push(slot);
+        self.event(
+            if previous.is_some() {
+                "moved"
+            } else {
+                "mounted"
+            },
+            &p.info,
+            json!({"from":previous.map(|s|s.token),"replaced":replace}),
+        );
+        Ok(())
+    }
+    async fn detach(&self, p: &mut Page) -> Result<()> {
+        if let Some(v) = p.view(&self.0) {
+            Layout::hidden().apply(&v).await?
+        }
+        p.info.revision = serial();
+        let token = p.info.active.take();
+        p.history.retain(|s| Some(&s.token) != token.as_ref());
+        p.info.state = if p.label.is_some() {
+            "suspended"
+        } else {
+            "logical"
+        };
+        p.timer = None;
+        p.idle = serial();
+        self.event("unmounted", &p.info, json!({"from":token}));
+        if p.info.options.keep_alive.delay() == Some(0) {
+            if let Err(error) = self
+                .before("beforeClose", p, json!({"reason":"keepAlive"}))
+                .await
+            {
+                self.event("error", &p.info, json!({"error":error}));
+                return Ok(());
+            }
+            return self.finish(p);
+        }
+        self.schedule(p);
+        Ok(())
+    }
+}
+#[tauri::command]
+async fn mount_page(
+    caller: Webview,
+    id: String,
+    generation: u64,
+    token: String,
+    layout: Layout,
+    replace: Option<String>,
+) -> Result<PageInfo> {
+    let f = Fabric::new(caller.app_handle());
+    let entry = f.find(&id)?;
+    let mut p = entry.lock().await;
+    p.check(generation)?;
+    if let Some(t) = &replace {
+        p.validate(&caller, t)?;
+    }
+    let slot = Slot {
+        created: serial(),
+        client: caller.label().into(),
+        window: caller.window().label().into(),
+        token,
+        layout,
+    };
+    if f.reg().closing.lock().unwrap().contains(&slot.window) {
+        return Err(err("WINDOW_UNAVAILABLE"));
+    }
+    let hook = if p.active().is_some() {
+        "beforeMove"
+    } else {
+        "beforeMount"
+    };
+    f.before(hook, &p, json!({"to":slot.token})).await?;
+    f.place(&mut p, slot, replace.as_deref()).await?;
+    Ok(p.info.clone())
+}
+#[tauri::command]
+async fn unmount_page(caller: Webview, id: String, generation: u64, token: String) -> Result<()> {
+    let f = Fabric::new(caller.app_handle());
+    let Ok(entry) = f.find(&id) else {
+        return Ok(());
+    };
+    let mut p = entry.lock().await;
+    if p.check(generation).is_err() {
+        return Ok(());
+    }
+    if p.info.active.as_ref() == Some(&token) {
+        p.validate(&caller, &token)?;
+        f.detach(&mut p).await?
+    } else {
+        p.history
+            .retain(|s| s.token != token || s.client != caller.label())
+    }
+    Ok(())
+}
+#[tauri::command]
+async fn apply_presentation(
+    caller: Webview,
+    id: String,
+    token: String,
+    layout: Layout,
+) -> Result<()> {
+    let f = Fabric::new(caller.app_handle());
+    let entry = f.find(&id)?;
+    let mut p = entry.lock().await;
+    let view = p.validate(&caller, &token)?;
+    if let Err(error) = layout.apply(&view).await {
+        if let Some(s) = p.active() {
+            s.layout
+                .apply(&view)
+                .await
+                .map_err(|_| err("RECOVERY_FAILED"))?
+        }
+        return Err(error.into());
+    }
+    let previous = p.history.last_mut().ok_or(err("INACTIVE_MOUNT"))?;
+    let changed = previous.layout.presentation != layout.presentation;
+    let presentation = layout.presentation;
+    previous.layout = layout;
+    if changed {
+        f.event(
+            "presentationChanged",
+            &p.info,
+            json!({"presentation":presentation}),
+        )
+    }
+    Ok(())
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PreviewMode {
+    #[default]
+    Still,
+    Detail,
+    Motion,
+    Full,
+    Stop,
+}
+#[tauri::command]
+async fn capture_frame(
+    caller: Webview,
+    id: String,
+    token: String,
+    mode: PreviewMode,
+) -> Result<tauri::ipc::Response> {
+    let f = Fabric::new(caller.app_handle());
+    let entry = f.find(&id)?;
+    let p = entry.lock().await;
+    let v = p.validate(&caller, &token)?;
+    if !matches!(mode, PreviewMode::Stop)
+        && !p
+            .active()
+            .is_some_and(|s| s.layout.presentation == Presentation::Preview)
+    {
+        return Err(err("INACTIVE_MOUNT"));
+    }
+    crate::capture::capture_preview(&v, mode)
+        .await
+        .map(tauri::ipc::Response::new)
+        .map_err(|message| FabricError {
+            code: "PREVIEW_FAILED",
+            message,
+        })
+}
+macro_rules! input {
+    ($name:ident,$send:ident) => {
+        #[tauri::command]
+        async fn $name(caller: Webview, id: String, token: String, event: Value) -> Result<()> {
+            let f = Fabric::new(caller.app_handle());
+            let entry = f.find(&id)?;
+            let p = entry.lock().await;
+            let v = p.validate(&caller, &token)?;
+            if !p
+                .active()
+                .is_some_and(|s| s.layout.presentation == Presentation::Preview)
+            {
+                return Err(err("INACTIVE_MOUNT"));
+            }
+            crate::child_input::$send(&v, event).await.map_err(native)
+        }
+    };
+}
+input!(forward_keyboard, forward_keyboard_event);
+input!(forward_mouse, forward_mouse_event);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Navigation {
+    Navigate(String),
+    Reload,
+    Back,
+    Forward,
+    Stop,
+}
+impl Fabric {
+    pub async fn navigate(&self, id: &str, action: Navigation) -> Result<()> {
+        let g = self.get(id).await?.generation;
+        self.navigate_generation(id, g, action).await
+    }
+    async fn navigate_generation(&self, id: &str, g: u64, action: Navigation) -> Result<()> {
+        let entry = self.find(id)?;
+        let mut p = entry.lock().await;
+        p.check(g)?;
+        if let Navigation::Navigate(url) = action {
+            let target = page_url(&url)?;
+            if let Some(v) = p.view(&self.0) {
+                let u = match target {
+                    WebviewUrl::External(u) => u,
+                    WebviewUrl::App(_) => {
+                        let mut base = tauri::Url::parse("http://tauri.localhost/").unwrap();
+                        if cfg!(debug_assertions)
+                            && let Some(dev) = &self.0.config().build.dev_url
+                        {
+                            base = dev.clone()
+                        }
+                        base.join(&url).map_err(native)?
+                    }
+                    _ => return Err(err("INVALID_URL")),
+                };
+                v.navigate(u).map_err(native)?;
+            } else {
+                p.info.revision = serial();
+                p.info.current_url = url.clone();
+                self.event("url", &p.info, json!({"value":url}))
+            }
+            return Ok(());
+        }
+        let v = p.view(&self.0).ok_or(err("WINDOW_UNAVAILABLE"))?;
+        let (tx, rx) = oneshot::channel();
+        v.with_webview(move |platform| unsafe {
+            if tx.is_closed() {
+                return;
+            }
+            let r = platform
+                .controller()
+                .CoreWebView2()
+                .and_then(|core| match action {
+                    Navigation::Reload => core.Reload(),
+                    Navigation::Back => core.GoBack(),
+                    Navigation::Forward => core.GoForward(),
+                    _ => core.Stop(),
+                });
+            let _ = tx.send(r.map_err(|e| e.to_string()));
+        })
+        .map_err(native)?;
+        tokio::time::timeout(Duration::from_secs(3), rx)
+            .await
+            .map_err(|_| err("NATIVE_TIMEOUT"))?
+            .map_err(native)?
+            .map_err(|message| FabricError {
+                code: "NAVIGATION_FAILED",
+                message,
+            })
+    }
+}
+#[tauri::command]
+async fn navigate_page(
+    app: AppHandle,
+    id: String,
+    generation: u64,
+    action: Navigation,
+) -> Result<()> {
+    Fabric(app)
+        .navigate_generation(&id, generation, action)
+        .await
+}
+
+impl Fabric {
+    fn entries(&self) -> Vec<Entry> {
+        self.reg().pages.lock().unwrap().values().cloned().collect()
+    }
+    async fn measure(&self, slot: &Slot) -> Result<Option<Layout>> {
+        let channel = self
+            .reg()
+            .clients
+            .lock()
+            .unwrap()
+            .get(&slot.client)
+            .map(|c| c.channel.clone())
+            .ok_or(err("WINDOW_UNAVAILABLE"))?;
+        let request = serial();
+        let (tx, rx) = oneshot::channel();
+        self.reg()
+            .replies
+            .lock()
+            .unwrap()
+            .insert(request, (slot.client.clone(), tx));
+        let sent =
+            channel.send(json!({"type":"measure","request":request,"detail":{"to":slot.token}}));
+        let reply = if sent.is_ok() {
+            tokio::time::timeout(Duration::from_secs(3), rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+        } else {
+            None
+        };
+        self.reg().replies.lock().unwrap().remove(&request);
+        let Some(value) = reply else { return Ok(None) };
+        if value == false {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|_| err("INACTIVE_MOUNT"))
+    }
+    async fn leave(&self, window: &str) -> Result<()> {
+        let mut plans = vec![];
+        for entry in self.entries() {
+            let p = entry.lock().await;
+            if !p
+                .view(&self.0)
+                .is_some_and(|v| v.window().label() == window)
+            {
+                continue;
+            }
+            let mut target = None;
+            if p.active().is_some() {
+                let choices: Vec<_> = p
+                    .history
+                    .iter()
+                    .rev()
+                    .filter(|s| {
+                        s.window != window
+                            && self.0.get_webview(&s.client).is_some()
+                            && !self.reg().closing.lock().unwrap().contains(&s.window)
+                    })
+                    .cloned()
+                    .collect();
+                let tokens: Vec<_> = choices.iter().map(|s| &s.token).collect();
+                self.event(
+                    "windowClosing",
+                    &p.info,
+                    json!({"detail":{"targets":tokens}}),
+                );
+                let choice = self
+                    .before("beforeWindowClose", &p, json!({"targets":tokens}))
+                    .await?;
+                for mut slot in choices {
+                    if choice.as_ref().is_some_and(|token| token != &slot.token) {
+                        continue;
+                    }
+                    if let Some(layout) = self.measure(&slot).await? {
+                        slot.layout = layout;
+                        target = Some(slot);
+                        break;
+                    }
+                }
+                if choice.is_some() && target.is_none() {
+                    return Err(err("INACTIVE_MOUNT"));
+                }
+                if target.is_some() {
+                    self.before("beforeMove", &p, json!({"returning":true}))
+                        .await?;
+                }
+            }
+            plans.push((entry.clone(), p.idle, target));
+        }
+        for (entry, idle, target) in plans {
+            let mut p = entry.lock().await;
+            if p.idle != idle {
+                return Err(err("OPERATION_IN_PROGRESS"));
+            }
+            if let Some(slot) = target {
+                if !p.history.iter().any(|s| s.token == slot.token) {
+                    return Err(err("INACTIVE_MOUNT"));
+                }
+                self.place(&mut p, slot, None).await?;
+            } else {
+                let v = p.view(&self.0).ok_or(err("WINDOW_UNAVAILABLE"))?;
+                Layout::hidden().apply(&v).await?;
+                let other = self.0.windows().into_iter().find(|(id, _)| {
+                    id != window && !self.reg().closing.lock().unwrap().contains(id)
+                });
+                if let Some((_, dest)) = other {
+                    v.reparent(&dest).map_err(native)?;
+                    self.reg()
+                        .native_windows
+                        .lock()
+                        .unwrap()
+                        .insert(p.info.generation, dest.label().into());
+                } else {
+                    close_child(v)?;
+                    self.reg()
+                        .native_windows
+                        .lock()
+                        .unwrap()
+                        .remove(&p.info.generation);
+                    p.label = None;
+                    p.info.title.clear();
+                    p.info.loading = false;
+                }
+                if p.info.active.is_some() {
+                    self.detach(&mut p).await?
+                } else if p.label.is_none() {
+                    p.info.revision = serial();
+                    p.info.state = "logical";
+                    self.event("stateChanged", &p.info, json!({}));
+                }
+            }
+            p.history.retain(|s| s.window != window);
+        }
+        Ok(())
+    }
+    async fn cleanup(&self, label: String, window: bool, cutoff: u64) {
+        for entry in self.entries() {
+            let mut p = entry.lock().await;
+            let gone = |s: &Slot| {
+                if s.created >= cutoff {
+                    return false;
+                }
+                if window {
+                    s.window == label
+                } else {
+                    s.client == label
+                }
+            };
+            let active = p.active().is_some_and(gone);
+            if window && p.label.is_some() && p.view(&self.0).is_none() {
+                self.reg()
+                    .native_windows
+                    .lock()
+                    .unwrap()
+                    .remove(&p.info.generation);
+                let native = p.label.take().unwrap();
+                let _ = self
+                    .0
+                    .run_on_main_thread(move || crate::capture::forget(&native));
+                p.info.revision = serial();
+                p.info.state = "logical";
+            }
+            if active && let Err(e) = self.detach(&mut p).await {
+                self.event("error", &p.info, json!({"error":e}));
+            }
+            p.history.retain(|s| !gone(s));
+        }
+    }
+}
+pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("webview-fabric")
+        .setup(|app, _| {
+            app.manage(Registry::default());
+            Ok(())
+        })
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+                && webview
+                    .state::<Registry>()
+                    .clients
+                    .lock()
+                    .unwrap()
+                    .remove(webview.label())
+                    .is_some()
+            {
+                let f = Fabric::new(webview.app_handle());
+                let label = webview.label().to_string();
+                let cutoff = serial();
+                tauri::async_runtime::spawn(async move {
+                    f.cleanup(label, false, cutoff).await;
+                });
+            }
+        })
+        .on_event(|app, event| {
+            let RunEvent::WindowEvent { label, event, .. } = event else {
+                return;
+            };
+            let f = Fabric::new(app);
+            let label = label.clone();
+            match event {
+                WindowEvent::CloseRequested { api, .. }
+                    if f.reg()
+                        .native_windows
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .any(|id| id == &label) =>
+                {
+                    api.prevent_close();
+                    if !f.reg().closing.lock().unwrap().insert(label.clone()) {
+                        return;
+                    }
+                    tauri::async_runtime::spawn(async move {
+                        let result = match f.leave(&label).await {
+                            Ok(()) => {
+                                f.0.get_window(&label)
+                                    .ok_or(err("WINDOW_UNAVAILABLE"))
+                                    .and_then(|w| w.destroy().map_err(native))
+                            }
+                            Err(e) => Err(e),
+                        };
+                        let Err(error) = result else { return };
+                        for page in f.list().await {
+                            let affected =
+                                f.reg().native_windows.lock().unwrap().get(&page.generation)
+                                    == Some(&label);
+                            if affected {
+                                f.event("error", &page, json!({"error":error}));
+                            }
+                        }
+                        f.reg().closing.lock().unwrap().remove(&label);
+                    });
+                }
+                WindowEvent::Destroyed => {
+                    f.reg().closing.lock().unwrap().remove(&label);
+                    f.reg()
+                        .clients
+                        .lock()
+                        .unwrap()
+                        .retain(|_, c| c.window != label);
+                    let cutoff = serial();
+                    tauri::async_runtime::spawn(async move {
+                        f.cleanup(label, true, cutoff).await;
+                    });
+                }
+                _ => {}
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            create_page,
+            get_page,
+            list_pages,
+            close_page,
+            mount_page,
+            unmount_page,
+            apply_presentation,
+            capture_frame,
+            forward_mouse,
+            forward_keyboard,
+            navigate_page,
+            subscribe,
+            set_hooks,
+            resolve_hook
+        ])
+        .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page() -> Page {
+        Page {
+            info: PageInfo {
+                options: PageOptions {
+                    id: "editor".into(),
+                    url: "/editor".into(),
+                    keep_alive: KeepAlive::default(),
+                },
+                generation: 1,
+                revision: 1,
+                state: "logical",
+                active: None,
+                current_url: "/editor".into(),
+                title: String::new(),
+                loading: false,
+            },
+            history: vec![],
+            label: None,
+            idle: 1,
+            timer: None,
+        }
+    }
+
+    #[test]
+    fn accepts_app_paths_and_web_urls_only() {
+        assert!(matches!(page_url("/settings"), Ok(WebviewUrl::App(_))));
+        assert!(matches!(
+            page_url("https://example.org"),
+            Ok(WebviewUrl::External(_))
+        ));
+        for url in [
+            "file:///tmp/example",
+            "//example.org",
+            "settings",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(page_url(url).unwrap_err().code, "INVALID_URL");
+        }
+    }
+
+    #[test]
+    fn keep_alive_uses_milliseconds_and_boolean_policies() {
+        let options: PageOptions = serde_json::from_value(json!({"id":"x","url":"/"})).unwrap();
+        assert_eq!(options.keep_alive.delay(), Some(30_000));
+        for (value, expected) in [
+            (json!(true), None),
+            (json!(false), Some(0)),
+            (json!(23), Some(23)),
+        ] {
+            let policy: KeepAlive = serde_json::from_value(value).unwrap();
+            assert_eq!(policy.delay(), expected);
+        }
+        assert!(serde_json::from_value::<KeepAlive>(json!(-1)).is_err());
+    }
+
+    #[test]
+    fn old_generation_cannot_control_recreated_page() {
+        let mut p = page();
+        assert!(p.check(1).is_ok());
+        p.info.generation = 2;
+        assert_eq!(p.check(1).unwrap_err().code, "PAGE_CLOSED");
+        p.info.state = "closed";
+        assert!(p.check(2).is_err());
+    }
+
+    #[test]
+    fn history_does_not_reactivate_without_a_commit() {
+        let mut p = page();
+        for token in ["a", "b"] {
+            p.history.push(Slot {
+                created: serial(),
+                client: token.into(),
+                window: token.into(),
+                token: token.into(),
+                layout: Layout::hidden(),
+            });
+        }
+        p.info.active = Some("b".into());
+        assert_eq!(p.active().unwrap().client, "b");
+        p.history.pop();
+        assert!(p.active().is_none());
+        p.info.active = Some("a".into());
+        assert_eq!(p.active().unwrap().client, "a");
+    }
+
+    #[tokio::test]
+    async fn dropping_timer_cancels_idle_wait() {
+        let mut p = page();
+        let (tx, rx) = oneshot::channel();
+        p.timer = Some(tx);
+        p.timer = None;
+        assert!(rx.await.is_err());
+    }
+}

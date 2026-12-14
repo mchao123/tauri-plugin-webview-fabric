@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-resolve-hook"
+description = "Enables the resolve_hook command without any pre-configured scope."
+commands.allow = ["resolve_hook"]
+
+[[permission]]
+identifier = "deny-resolve-hook"
+description = "Denies the resolve_hook command without any pre-configured scope."
+commands.deny = ["resolve_hook"]

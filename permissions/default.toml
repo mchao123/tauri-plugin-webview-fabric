@@ -1,0 +1,18 @@
+[default]
+description = "Manage application-wide WebView pages from trusted local windows."
+permissions = [
+  "allow-create-page",
+  "allow-get-page",
+  "allow-list-pages",
+  "allow-mount-page",
+  "allow-unmount-page",
+  "allow-close-page",
+  "allow-navigate-page",
+  "allow-apply-presentation",
+  "allow-capture-frame",
+  "allow-forward-mouse",
+  "allow-forward-keyboard",
+  "allow-subscribe",
+  "allow-set-hooks",
+  "allow-resolve-hook",
+]

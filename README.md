@@ -1,0 +1,179 @@
+﻿# WebView Fabric
+
+English · [简体中文](./README.zh-CN.md)
+
+Mount a native Tauri child WebView in a DOM element, draw app UI over it, and move the same running page between windows.
+
+![A rounded WebView showing the Tauri repository on GitHub. Half of a panel from the parent DOM covers the WebView and half extends beyond its right edge.](./docs/github-overlay.png)
+
+_Captured on Windows with WebView2. The rounded GitHub view is a child WebView. The floating panel belongs to the parent document._
+
+## What it does
+
+- **Keep menus and dialogs on top.** When an overlay covers the child or a scroll container clips it, Fabric shows a live preview in the DOM and forwards input. It restores native rendering when the view is clear.
+- **Follow the layout.** The view tracks the container’s position, size, pixel ratio and CSS corner radii. Preview updates pause when the view is offscreen.
+- **Move a running page.** Mount the same page ID in another window to take over the existing WebView. Closing that window normally brings the page back to its previous container.
+- **Manage pages from Rust or TypeScript.** Share a process-wide page registry, navigate, observe changes and choose how long unused pages stay alive.
+
+**Platform** · Windows with WebView2, Tauri 2.13 and the Wry runtime. Uses Tauri’s `unstable` multi-WebView API.
+
+## Try the overlay
+
+In the parent document, put the panel **beside** the mount element. Position its center on the WebView’s right edge. Only the WebView container gets rounded clipping, so the outer half of the panel stays visible.
+
+```html
+<div class="workspace">
+  <div id="github"></div>
+  <aside class="panel" hidden>This panel belongs to the parent DOM.</aside>
+</div>
+<button id="toggle">Toggle panel</button>
+
+<style>
+  .workspace {
+    position: relative;
+    padding-right: 160px;
+    background: #11192a;
+  }
+  #github {
+    height: 560px;
+    border-radius: 28px;
+  }
+  .panel {
+    position: absolute;
+    z-index: 1;
+    top: 50%;
+    right: 160px;
+    transform: translate(50%, -50%);
+    box-sizing: border-box;
+    width: 320px;
+    padding: 28px;
+    border-radius: 20px;
+    background: #1d2944;
+    color: white;
+    box-shadow: 0 16px 40px #08132755;
+  }
+</style>
+```
+
+```ts
+import { WebviewFabric } from "tauri-plugin-webview-fabric";
+
+const page = await WebviewFabric.getOrCreate({
+  id: "github",
+  url: "https://github.com/tauri-apps/tauri",
+});
+const mount = await page.mount(document.querySelector<HTMLElement>("#github")!);
+
+const panel = document.querySelector<HTMLElement>(".panel")!;
+document.querySelector("#toggle")!.addEventListener("click", () => {
+  panel.hidden = !panel.hidden;
+});
+```
+
+Automatic detection uses `IntersectionObserver` and can take about 100 ms. For an animated dialog, call `await mount.setDisplayMode("preview")` before opening it and `await mount.setDisplayMode("auto")` after closing it. Check `mount.presentation` for `native`, `preview` or `hidden`.
+
+## Install locally
+
+These paths assume sibling checkouts and the current directory name. Run `npm ci` in the plugin directory, then install the frontend package in your app.
+
+```sh
+npm install @tauri-apps/api@^2.13.0 ../tauri-plugin-webview-mount
+```
+
+Add the Rust dependency to `src-tauri/Cargo.toml`.
+
+```toml
+[dependencies]
+tauri-plugin-webview-fabric = { path = "../../tauri-plugin-webview-mount" }
+```
+
+Register `.plugin(tauri_plugin_webview_fabric::init())` on your Tauri builder. Grant the default capability only to trusted local WebViews. It allows them to inspect, navigate and close **all** managed pages. Replace the example labels with your own.
+
+```json
+{
+  "identifier": "fabric-windows",
+  "webviews": ["main", "reader"],
+  "permissions": ["core:default", "webview-fabric:default"]
+}
+```
+
+## Move a page between windows
+
+Run this in a second app window with its own empty `#reader` element. Fabric handles the handoff. The first window’s page handle still works.
+
+```ts
+import { WebviewFabric } from "tauri-plugin-webview-fabric";
+
+const page = await WebviewFabric.get("github");
+const mount = await page.mount(document.querySelector<HTMLElement>("#reader")!);
+```
+
+One page has one active mount. A previous mount remains eligible for automatic return until its element is removed or you call `await mount.unmount()`. Releasing an old mount never detaches the current one. Within a window, use `const next = await mount.moveTo(element)` and keep the returned mount. Give each mount its own unpadded container with a nonzero size.
+
+## Page lifetime
+
+`create` registers a logical page. The first mount creates the native WebView. `getOrCreate` atomically reuses an ID if its initial URL and `keepAlive` match. Conflicts return `CONFIG_CONFLICT`. Use `get(id)`, `has(id)`, `list()` and `close(id)` to manage the registry.
+
+| `keepAlive`                | When the page has no active mount                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------ |
+| Omitted or positive number | Default 30,000 ms. The timer starts at creation or unmount. A successful mount cancels it. |
+| `false` or `0`             | Close immediately on unmount. The initial mount can still happen.                          |
+| `true`                     | Retain until explicit close or process exit.                                               |
+
+`await page.close()` releases the whole page. Reusing its ID creates a new instance. Hidden pages may continue playing audio.
+
+On a normal window close, Fabric tries the most recent valid container, then parks the page in another available window. Closing the last window releases the native instance. If the app keeps the process alive, the next mount reloads the current URL. In-memory state, form entries and browsing history are lost. Direct window destruction bypasses the close request and handoff.
+
+## Navigation and events
+
+Use `page.navigate(url)` with HTTP(S) or an app path such as `/settings.html`. The app controls which destinations to allow. New windows are blocked. `reload()`, `back()`, `forward()` and `stop()` require a native instance. Read `page.state`, `page.url`, `page.title`, `page.loading` or `page.info` to track progress.
+
+```ts
+const off = await WebviewFabric.on("moved", (event) =>
+  console.log(event.pageId),
+);
+const guard = await page.on("beforeWindowClose", (event) => {
+  return event.detail?.targets?.[0];
+});
+
+// On component teardown
+await guard();
+await off();
+await mount.unmount();
+```
+
+- `beforeMount`, `beforeMove` and `beforeClose` can veto operations. Only the active window handles `beforeWindowClose` and can select a previous mount token. All subscribed windows can observe `windowClosing`.
+- Handlers run in registration order within a window. Returning `false`, throwing or exceeding five seconds cancels the operation. Read snapshots inside hooks and avoid awaiting another write to the same page.
+- Listen for `created`, `mounted`, `moved`, `unmounted`, `closed`, `stateChanged`, `presentationChanged`, `loading`, `url`, `title`, `crashed` and `error`. Errors in post-operation handlers do not roll back changes. Check `WebviewError.code` for rejected calls.
+
+## Rust API
+
+Use the same ID and options as the frontend. DOM mounting stays in JavaScript.
+
+```rust
+use tauri_plugin_webview_fabric::{Fabric, FabricError, KeepAlive, PageOptions};
+
+async fn register(app: &tauri::AppHandle) -> Result<(), FabricError> {
+    Fabric::new(app).get_or_create(PageOptions {
+        id: "github".into(),
+        url: "https://github.com/tauri-apps/tauri".into(),
+        keep_alive: KeepAlive::default(),
+    }).await?;
+    Ok(())
+}
+```
+
+`Fabric` also exposes `create`, `get`, `has`, `list`, `navigate` and `close`. Listen for `webview-fabric` with Tauri’s `Listener`.
+
+## Limitations and tests
+
+Preview frames can lag. Without visibility tracking, automatic detection only covers clipping. Mouse, wheel, keyboard and some IME input are forwarded. Touch, system drag and drop, protected video and complex IME input are unverified. Moving between windows may briefly blank the view.
+
+```sh
+cargo test --locked
+cargo clippy --all-targets --all-features --locked -- -D warnings
+npm test
+npm run test:desktop
+```
+
+The desktop test launches hidden Windows WebViews and a temporary local HTTP server.

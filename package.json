@@ -1,0 +1,26 @@
+{
+  "name": "tauri-plugin-webview-fabric",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.zh-CN.md",
+    "docs/github-overlay.png"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepare": "npm run build",
+    "test": "npm run build && node --test tests/*.mjs",
+    "test:desktop": "npm run build && node tests/desktop/run.mjs"
+  },
+  "peerDependencies": {
+    "@tauri-apps/api": "^2.13.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "typescript": "^5.9"
+  }
+}

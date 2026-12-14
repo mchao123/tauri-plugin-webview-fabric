@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-forward-mouse"
+description = "Enables the forward_mouse command without any pre-configured scope."
+commands.allow = ["forward_mouse"]
+
+[[permission]]
+identifier = "deny-forward-mouse"
+description = "Denies the forward_mouse command without any pre-configured scope."
+commands.deny = ["forward_mouse"]

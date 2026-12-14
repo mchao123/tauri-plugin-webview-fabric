@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-unmount-page"
+description = "Enables the unmount_page command without any pre-configured scope."
+commands.allow = ["unmount_page"]
+
+[[permission]]
+identifier = "deny-unmount-page"
+description = "Denies the unmount_page command without any pre-configured scope."
+commands.deny = ["unmount_page"]

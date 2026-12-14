@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-forward-keyboard"
+description = "Enables the forward_keyboard command without any pre-configured scope."
+commands.allow = ["forward_keyboard"]
+
+[[permission]]
+identifier = "deny-forward-keyboard"
+description = "Denies the forward_keyboard command without any pre-configured scope."
+commands.deny = ["forward_keyboard"]

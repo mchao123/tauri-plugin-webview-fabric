@@ -1,0 +1,7 @@
+/target/
+/node_modules/
+/dist/
+*.tgz
+/tests/desktop/ui/
+/tests/desktop/gen/
+/tests/desktop/target/

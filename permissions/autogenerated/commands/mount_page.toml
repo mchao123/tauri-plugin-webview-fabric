@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-mount-page"
+description = "Enables the mount_page command without any pre-configured scope."
+commands.allow = ["mount_page"]
+
+[[permission]]
+identifier = "deny-mount-page"
+description = "Denies the mount_page command without any pre-configured scope."
+commands.deny = ["mount_page"]

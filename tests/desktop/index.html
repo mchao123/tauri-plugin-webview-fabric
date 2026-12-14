@@ -1,0 +1,155 @@
+﻿<div id="target" style="width: 300px; height: 200px; border-radius: 10px"></div>
+<script type="importmap">
+  { "imports": { "@tauri-apps/api/core": "./api/core.js" } }
+</script>
+<script type="module">
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const check = async (label, test) => {
+    for (let i = 0; i < 100; i++) {
+      if (await test()) return;
+      await wait(50);
+    }
+    throw Error(label);
+  };
+  const assert = (ok, msg) => {
+    if (!ok) throw Error(msg);
+  };
+  try {
+    const { WebviewFabric: f } = await import("./index.js");
+    const target = document.querySelector("#target");
+    if (location.search === "?restored") {
+      const page = await f.get("persist");
+      assert(page.state === "logical", "unexpected native state");
+      await page.mount(target);
+      await check("restored title", () => page.title === "fabric");
+      assert((await invoke("children")).length === 1, "restored native view");
+      await page.close();
+      await invoke("finish", { message: "PASS" });
+    } else if (location.search) {
+      await check("second waiting", () => f.has("ready"));
+      const page = await f.get("editor");
+      let cancel = true;
+      await page.on("beforeWindowClose", () => !cancel);
+      const m = await page.mount(target);
+      await check("old handle navigation", () => page.url.includes("next"));
+      await invoke("close_second");
+      await wait(450);
+      assert(m.active, "close veto ignored");
+      cancel = false;
+      await f.create({ id: "veto-tested", url: "/unused" });
+      await invoke("close_second");
+    } else {
+      const url = "http://127.0.0.1:" + (await invoke("port"));
+      const [page, same] = await Promise.all([
+        f.getOrCreate({ id: "editor", url }),
+        f.getOrCreate({ id: "editor", url }),
+      ]);
+      assert(page === same, "duplicate handle");
+      assert(!(await invoke("children")).length, "unexpected native page");
+      await f.getOrCreate({ id: "editor", url: url + "/different" }).then(
+        () => {
+          throw Error("configuration overwritten");
+        },
+        (e) => assert(e.code === "CONFIG_CONFLICT", e),
+      );
+      let veto = await page.on("beforeMount", async () => {
+        await f.list();
+        return false;
+      });
+      await page.mount(target).then(
+        () => {
+          throw Error("mount veto ignored");
+        },
+        (e) => assert(e.code === "HOOK_REJECTED", e),
+      );
+      await veto();
+      const mount = await page.mount(target);
+      await check("page title", () => page.title === "fabric");
+      await page.navigate(url + "/history");
+      await check("navigation", () => page.url.endsWith("/history") && !page.loading);
+      await page.back();
+      await check("back", () => !page.url.includes("history") && !page.loading);
+      await page.forward();
+      await check("forward", () => page.url.endsWith("/history") && !page.loading);
+      await page.reload();
+      await wait(200);
+      await page.stop();
+      const [native] = await invoke("children");
+      assert(native, "no native view");
+      const overlay = document.createElement("div");
+      overlay.style.cssText =
+        "position:fixed;left:20px;top:20px;width:50px;height:60px;background:black;z-index:20";
+      document.body.append(overlay);
+      await check("preview pixels", () => {
+        const canvas = document.querySelector("canvas");
+        if (!canvas) return false;
+        const [r, g, b] = canvas
+          .getContext("2d")
+          .getImageData(120, 90, 1, 1).data;
+        return r > 180 && g < 60 && b < 60;
+      });
+      const send = (cmd, event) =>
+        invoke("plugin:webview-fabric|" + cmd, {
+          id: page.id,
+          token: mount.token,
+          event,
+        });
+      await send("forward_mouse", { type: "move", x: 5, y: 5 });
+      await send("forward_keyboard", {
+        type: "keyDown",
+        key: "a",
+        code: "KeyA",
+      });
+      overlay.remove();
+      await f.create({ id: "ready", url: "/unused" });
+      await check("automatic takeover", () => !mount.active);
+      await send("forward_mouse", { type: "move", x: 5, y: 5 }).then(
+        () => {
+          throw Error("stale input");
+        },
+        (e) => assert(e.code === "INACTIVE_MOUNT", e),
+      );
+      await page.navigate(url + "/next");
+      await check("return to main", () => mount.active);
+      assert(await f.has("veto-tested"), "window closed despite veto");
+      assert(
+        (await invoke("children"))[0] === native,
+        "native instance changed",
+      );
+      await mount.unmount();
+      await Promise.all([page.close(), page.close()]);
+      await check(
+        "orphaned child",
+        async () => !(await invoke("children")).length,
+      );
+      const instant = await f.create({ id: "instant", url, keepAlive: false });
+      const current = await instant.mount(target);
+      await current.unmount();
+      assert(!(await f.has("instant")), "immediate release");
+      const pin = await f.create({ id: "pin", url, keepAlive: true });
+      const first = await pin.mount(target);
+      const another = document.createElement("div");
+      another.style.cssText = "width:200px;height:120px";
+      document.body.append(another);
+      const moved = await first.moveTo(another);
+      await first.unmount();
+      assert(moved.active, "stale unmount");
+      another.remove();
+      await check("DOM removal", () => !moved.active);
+      assert(await f.has("pin"), "permanent release");
+      await pin.close();
+      const idle = await f.create({ id: "idle", url, keepAlive: 120 });
+      await check("idle timeout", () => idle.state === "closed");
+      for (const remaining of await f.list()) await remaining.close();
+      const persist = await f.create({ id: "persist", url, keepAlive: true });
+      await persist.mount(target);
+      await check("persist title", () => persist.title === "fabric");
+      await invoke("close_last");
+    }
+  } catch (e) {
+    await invoke("finish", {
+      message: location.search + " " + String(e) + " " + e.stack,
+    });
+  }
+</script>

@@ -1,0 +1,19 @@
+fn main() {
+    tauri_plugin::Builder::new(&[
+        "create_page",
+        "get_page",
+        "list_pages",
+        "mount_page",
+        "unmount_page",
+        "close_page",
+        "navigate_page",
+        "apply_presentation",
+        "capture_frame",
+        "forward_mouse",
+        "forward_keyboard",
+        "subscribe",
+        "set_hooks",
+        "resolve_hook",
+    ])
+    .build();
+}

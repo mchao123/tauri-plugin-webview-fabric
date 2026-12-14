@@ -1,0 +1,394 @@
+## Default Permission
+
+Manage application-wide WebView pages from trusted local windows.
+
+#### This default permission set includes the following:
+
+- `allow-create-page`
+- `allow-get-page`
+- `allow-list-pages`
+- `allow-mount-page`
+- `allow-unmount-page`
+- `allow-close-page`
+- `allow-navigate-page`
+- `allow-apply-presentation`
+- `allow-capture-frame`
+- `allow-forward-mouse`
+- `allow-forward-keyboard`
+- `allow-subscribe`
+- `allow-set-hooks`
+- `allow-resolve-hook`
+
+## Permission Table
+
+<table>
+<tr>
+<th>Identifier</th>
+<th>Description</th>
+</tr>
+
+
+<tr>
+<td>
+
+`webview-fabric:allow-apply-presentation`
+
+</td>
+<td>
+
+Enables the apply_presentation command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-apply-presentation`
+
+</td>
+<td>
+
+Denies the apply_presentation command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-capture-frame`
+
+</td>
+<td>
+
+Enables the capture_frame command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-capture-frame`
+
+</td>
+<td>
+
+Denies the capture_frame command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-close-page`
+
+</td>
+<td>
+
+Enables the close_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-close-page`
+
+</td>
+<td>
+
+Denies the close_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-create-page`
+
+</td>
+<td>
+
+Enables the create_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-create-page`
+
+</td>
+<td>
+
+Denies the create_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-forward-keyboard`
+
+</td>
+<td>
+
+Enables the forward_keyboard command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-forward-keyboard`
+
+</td>
+<td>
+
+Denies the forward_keyboard command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-forward-mouse`
+
+</td>
+<td>
+
+Enables the forward_mouse command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-forward-mouse`
+
+</td>
+<td>
+
+Denies the forward_mouse command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-get-page`
+
+</td>
+<td>
+
+Enables the get_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-get-page`
+
+</td>
+<td>
+
+Denies the get_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-list-pages`
+
+</td>
+<td>
+
+Enables the list_pages command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-list-pages`
+
+</td>
+<td>
+
+Denies the list_pages command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-mount-page`
+
+</td>
+<td>
+
+Enables the mount_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-mount-page`
+
+</td>
+<td>
+
+Denies the mount_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-navigate-page`
+
+</td>
+<td>
+
+Enables the navigate_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-navigate-page`
+
+</td>
+<td>
+
+Denies the navigate_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-resolve-hook`
+
+</td>
+<td>
+
+Enables the resolve_hook command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-resolve-hook`
+
+</td>
+<td>
+
+Denies the resolve_hook command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-set-hooks`
+
+</td>
+<td>
+
+Enables the set_hooks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-set-hooks`
+
+</td>
+<td>
+
+Denies the set_hooks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-subscribe`
+
+</td>
+<td>
+
+Enables the subscribe command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-subscribe`
+
+</td>
+<td>
+
+Denies the subscribe command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-unmount-page`
+
+</td>
+<td>
+
+Enables the unmount_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-unmount-page`
+
+</td>
+<td>
+
+Denies the unmount_page command without any pre-configured scope.
+
+</td>
+</tr>
+</table>
