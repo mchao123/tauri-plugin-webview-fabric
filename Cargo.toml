@@ -1,6 +1,6 @@
 [package]
 name = "tauri-plugin-webview-fabric"
-version = "0.3.2"
+version = "0.3.3"
 license = "MIT"
 edition = "2024"
 links = "tauri-plugin-webview-fabric"

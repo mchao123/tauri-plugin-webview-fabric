@@ -7,6 +7,8 @@
 
 把 Tauri 原生子 WebView 挂到 DOM 容器中，在网页上方显示应用自己的菜单和弹窗，还能把正在运行的页面移到另一个窗口。
 
+**0.3.3 修复** 挂载 WebView 后，即使样式表延迟加载或容器切换 CSS 类，自动添加的相对定位也不会覆盖容器的定位样式。
+
 **0.3.2 修复** 遮挡出现和消失时，共享纹理预览沿用同一条视频轨道，减少切换闪烁，并修复原生 WebView 仍盖住弹层的问题。
 
 **0.3.0 新版** 默认在遮挡时优先使用 GPU 共享纹理，不支持时自动回退到 JPEG。升级时请同时更新 npm 和 Rust 包。每次获取页面都会返回独立句柄，比较页面身份请使用 `id` 和 `generation`。
@@ -124,8 +126,8 @@ const mount = await page.mount(element, {
 在 Tauri 应用根目录安装前端和 Rust 两个包。
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.2
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3.2
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.3
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3.3
 ```
 
 本地开发时，先在插件目录执行 `npm ci`，再用本地目录安装 npm 依赖，并在 `src-tauri/Cargo.toml` 中通过 `path` 引用插件。

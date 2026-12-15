@@ -255,12 +255,7 @@ export class Surface {
 
   private _isDestroyed = false;
   private restoreIsolation?: () => void;
-  private containerPositionOverride: {
-    container: HTMLElement;
-    value: string;
-    priority: string;
-    appliedPriority: string;
-  } | null = null;
+  private restoreContainerPosition?: () => void;
   private mountRevision = 0;
   private _isObscured = false;
   private known = false;
@@ -332,41 +327,18 @@ export class Surface {
   private ensureContainerPosition(container: HTMLElement) {
     if (getComputedStyle(container).position !== "static") return;
 
-    const value = container.style.getPropertyValue("position");
-    const priority = container.style.getPropertyPriority("position");
-    container.style.setProperty("position", "relative");
-    if (getComputedStyle(container).position === "static") {
-      container.style.setProperty("position", "relative", "important");
-    }
-
-    this.containerPositionOverride = {
-      container,
-      value,
-      priority,
-      appliedPriority: container.style.getPropertyPriority("position"),
+    // Let late stylesheets and class changes win, including layered utilities.
+    const marker = "data-fabric-position-" + crypto.randomUUID();
+    const style = container.ownerDocument.createElement("style");
+    style.textContent = "@layer { :where([" + marker + "]) { position: relative } }";
+    const root = container.getRootNode();
+    const host = root instanceof ShadowRoot ? root : container.ownerDocument.head;
+    host.prepend(style);
+    container.setAttribute(marker, "");
+    this.restoreContainerPosition = () => {
+      container.removeAttribute(marker);
+      style.remove();
     };
-  }
-
-  private restoreContainerPosition(container: HTMLElement) {
-    const override = this.containerPositionOverride;
-    if (!override || override.container !== container) return;
-
-    if (
-      container.style.getPropertyValue("position") === "relative" &&
-      container.style.getPropertyPriority("position") ===
-        override.appliedPriority
-    ) {
-      if (override.value) {
-        container.style.setProperty(
-          "position",
-          override.value,
-          override.priority,
-        );
-      } else {
-        container.style.removeProperty("position");
-      }
-    }
-    this.containerPositionOverride = null;
   }
 
   private startAutoUpdate() {
@@ -1243,7 +1215,8 @@ export class Surface {
     this.stopAutoUpdate();
     this.video = undefined;
     this.restoreIsolation?.();
-    if (this.container) this.restoreContainerPosition(this.container);
+    this.restoreContainerPosition?.();
+    this.restoreContainerPosition = undefined;
     this.container = null;
     this.setForwardingListeners(false);
   }

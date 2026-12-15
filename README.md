@@ -7,6 +7,8 @@ English · [简体中文](./README.zh-CN.md)
 
 Mount a native Tauri child WebView in a DOM element, draw app UI over it, and move the same running page between windows.
 
+**Fixed in 0.3.3** Mounting a WebView now preserves container positioning even when CSS loads or classes change after mounting.
+
 **Fixed in 0.3.2** Shared texture previews keep the same video track as overlays appear and disappear. This reduces flicker during transitions and fixes cases where the native WebView remained above an overlay.
 
 **New in 0.3.0** — Covered views now prefer GPU shared textures and fall back to JPEG automatically. Upgrade the npm package and Rust crate together. Each lookup returns an independent handle, so compare `id` and `generation` to identify the same page.
@@ -124,8 +126,8 @@ These figures count receiver-side `requestVideoFrameCallback` callbacks. Results
 From the Tauri app root, install both packages.
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.2
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3.2
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.3
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3.3
 ```
 
 For local development, run `npm ci` in the plugin checkout. Use its directory as the npm dependency and a Cargo path dependency in `src-tauri/Cargo.toml`.

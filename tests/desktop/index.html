@@ -273,10 +273,22 @@
       );
       const instant = await f.create({ id: "instant", url, keepAlive: false });
       const current = await instant.mount(target);
+      assert(getComputedStyle(target).position === "relative", "missing fallback");
+      const rules = document.createElement("style");
+      document.head.append(rules);
+      for (const position of ["absolute", "fixed", "sticky", "relative"]) {
+        rules.textContent = `@layer utilities { #target { position: ${position} } }`;
+        assert(getComputedStyle(target).position === position, "overrode " + position);
+      }
+      rules.remove();
       await current.unmount();
+      assert(getComputedStyle(target).position === "static", "position not restored");
       assert(!(await f.has("instant")), "immediate release");
       const pin = await f.create({ id: "pin", url, keepAlive: true });
+      target.style.position = "absolute";
       const first = await pin.mount(target);
+      assert(target.style.position === "absolute", "overrode inline position");
+      target.style.removeProperty("position");
       const another = document.createElement("div");
       another.style.cssText = "width:200px;height:120px";
       document.body.append(another);
