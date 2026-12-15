@@ -17,7 +17,7 @@ pub(crate) async fn start(_: &Webview, _: &Webview, _: bool) -> Result<String, S
 }
 
 #[cfg(fabric_texture)]
-pub(crate) use native::{start, stop, update};
+pub(crate) use native::{start, stop, stop_all, update};
 
 #[cfg(not(fabric_texture))]
 pub(crate) async fn update(_: &Webview, _: Update) -> Result<(), String> {
@@ -201,6 +201,11 @@ mod native {
 
     thread_local! {
         static STREAMS: RefCell<HashMap<String, Stream>> = RefCell::default();
+    }
+
+    // Drop streams while the UI thread and its COM apartment are still alive.
+    pub(crate) fn stop_all() {
+        drop(STREAMS.take());
     }
 
     pub(crate) fn stop(label: &str) {

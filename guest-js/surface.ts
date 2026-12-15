@@ -145,6 +145,13 @@ export function previewLayout(element: HTMLElement, backend: PreviewBackend) {
     texture: backend === "texture" || (backend === "auto" && textureAvailable()),
   };
 }
+// Occlusion alone needs a preview. Skip it only when the mount cannot paint.
+function outsideView(element: HTMLElement, rect: DOMRect) {
+  return rect.right <= 0 || rect.bottom <= 0 ||
+    rect.left >= window.innerWidth || rect.top >= window.innerHeight ||
+    element.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false;
+}
+
 export function layoutFor(element: HTMLElement, presentation: Presentation) {
   const rect = element.getBoundingClientRect();
   const bounds = webviewBounds(rect);
@@ -153,7 +160,8 @@ export function layoutFor(element: HTMLElement, presentation: Presentation) {
     !bounds.width ||
     !bounds.height ||
     document.hidden ||
-    presentation === "hidden"
+    presentation === "hidden" ||
+    outsideView(element, rect)
   )
     return {
       x: -2,
@@ -251,6 +259,7 @@ export class Surface {
   private forwardedComposing = false;
   private lastRect: DOMRect | null = null;
   private lastBorderRadius = "";
+  private lastOutside = false;
   private lastPixelRatio = 0;
 
   private _isDestroyed = false;
@@ -352,7 +361,9 @@ export class Surface {
         rect.width !== this.lastRect?.width ||
         rect.height !== this.lastRect?.height ||
         pixelRatio !== this.lastPixelRatio;
+      const outside = outsideView(this.container, rect);
       const hasChanged =
+        outside !== this.lastOutside ||
         sizeChanged ||
         rect.x !== this.lastRect?.x ||
         rect.y !== this.lastRect?.y ||
@@ -361,6 +372,7 @@ export class Surface {
       if (hasChanged) {
         if (sizeChanged) this.quality = new PreviewQuality();
         this.resetPreviewRate();
+        this.lastOutside = outside;
         this.lastRect = rect;
         this.lastBorderRadius = borderRadius;
         this.lastPixelRatio = pixelRatio;

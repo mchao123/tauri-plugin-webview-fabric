@@ -23,10 +23,25 @@ using namespace winrt::Windows::Graphics::DirectX::Direct3D11;
 struct Device {
     com_ptr<ID3D11Device> gpu;
     com_ptr<ID3D11DeviceContext> ctx;
+    IDirect3DDevice capture{nullptr};
     Device() {
         check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
             gpu.put(), nullptr, ctx.put()));
+        com_ptr<::IInspectable> inspectable;
+        check_hresult(CreateDirect3D11DeviceFromDXGIDevice(gpu.as<IDXGIDevice>().get(), inspectable.put()));
+        capture = inspectable.as<IDirect3DDevice>();
+    }
+
+    // The immediate context stays on one WebView2 STA. Only live streams own it.
+    static std::shared_ptr<Device> acquire() {
+        static thread_local std::weak_ptr<Device> cached;
+        auto device = cached.lock();
+        if (!device || FAILED(device->gpu->GetDeviceRemovedReason())) {
+            device = std::make_shared<Device>();
+            cached = device;
+        }
+        return device;
     }
 };
 
@@ -80,13 +95,19 @@ struct CaptureHost {
 // Owned and called exclusively on the receiving WebView2's STA.
 struct PreviewStream {
     CaptureHost host;
-    Device device;
+    const std::shared_ptr<Device> device = Device::acquire();
     com_ptr<TextureStream> stream;
-    IDirect3DDevice captureDevice{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
     GraphicsCaptureSession session{nullptr};
     EventRegistrationToken token{};
+    static constexpr int captureFrames = 1;
+    static constexpr unsigned maxOutputs = 3;
+    static constexpr UINT trimDelayMs = 500;
+    static constexpr UINT_PTR refreshTimer = 2;
+    ULONGLONG refreshAfter = 0;
     unsigned allocated = 0;
+    ULONGLONG lastPresent = 0;
+    bool trimScheduled = false;
 
     HWND child = nullptr;
     bool native = false, started = false;
@@ -98,12 +119,27 @@ struct PreviewStream {
     const char* stage = "environment";
 
     static LRESULT CALLBACK dispatch(HWND window, UINT message, WPARAM w, LPARAM l) noexcept {
-        if (message != WM_APP && message != WM_APP + 1) return DefWindowProcW(window, message, w, l);
+        if (message != WM_APP && message != WM_APP + 1 && message != WM_TIMER)
+            return DefWindowProcW(window, message, w, l);
         auto self = reinterpret_cast<PreviewStream*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         if (self && SUCCEEDED(self->failure)) {
-            self->pending->store(false);
+            if (message == WM_TIMER && w == 1) {
+                if (GetTickCount64() - self->lastPresent >= trimDelayMs) {
+                    KillTimer(window, 1);
+                    self->trimScheduled = false;
+                    self->trimOutputs(1);
+                }
+                return 0;
+            }
+            if (message == WM_APP) self->pending->store(false);
             try {
-                if (message == WM_APP + 1 && !self->started) {
+                if (message == WM_TIMER && w == refreshTimer) {
+                    KillTimer(window, refreshTimer);
+                    if (self->pool && self->refreshAfter && self->lastPresent < self->refreshAfter) {
+                        self->closeCapture();
+                        self->startCapture();
+                    }
+                } else if (message == WM_APP + 1 && !self->started) {
                     self->started = true;
                     if (self->session) self->session.StartCapture();
                 } else if (message == WM_APP && self->pool) self->submit();
@@ -117,15 +153,12 @@ struct PreviewStream {
         com_ptr<TextureEnvironment> factory;
         check_hresult(env->QueryInterface(__uuidof(TextureEnvironment), factory.put_void()));
         stage = "create stream";
-        check_hresult(factory->CreateTextureStream(id, device.gpu.get(), stream.put()));
+        check_hresult(factory->CreateTextureStream(id, device->gpu.get(), stream.put()));
         stage = "origin";
         check_hresult(stream->AddAllowedOrigin(origin, FALSE));
         child = source;
         if (!(GetWindowLongW(child, GWL_STYLE) & WS_CHILD))
             throw hresult_invalid_argument();
-        com_ptr<::IInspectable> inspectable;
-        check_hresult(CreateDirect3D11DeviceFromDXGIDevice(device.gpu.as<IDXGIDevice>().get(), inspectable.put()));
-        captureDevice = inspectable.as<IDirect3DDevice>();
         // WebView2 requires presentation on its owning STA. The capture
         // thread posts only a notification and never touches the stream.
         WNDCLASSW wc{};
@@ -146,6 +179,8 @@ struct PreviewStream {
     }
 
     void closeCapture() {
+        if (dispatcher) KillTimer(dispatcher, refreshTimer);
+        refreshAfter = 0;
         subscription.revoke();
         auto oldSession = std::exchange(session, nullptr);
         auto oldPool = std::exchange(pool, nullptr);
@@ -168,19 +203,23 @@ struct PreviewStream {
             return;
         }
         host.attach(child);
+        startCapture();
+    }
+
+    void startCapture() {
         stage = "capture";
         auto capture = get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
         GraphicsCaptureItem item{nullptr};
         check_hresult(capture->CreateForWindow(host.window,
             guid_of<GraphicsCaptureItem>(), put_abi(item)));
         pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            captureDevice, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, item.Size());
+            device->capture, DirectXPixelFormat::B8G8R8A8UIntNormalized, captureFrames, item.Size());
         session = pool.CreateCaptureSession(item);
         if (auto cursor = session.try_as<IGraphicsCaptureSession2>())
             cursor.IsCursorCaptureEnabled(false);
         if (auto rate = session.try_as<IGraphicsCaptureSession5>())
             rate.MinUpdateInterval(std::chrono::milliseconds(1));
-        // One notification drains the pool. Don't queue work for every captured frame.
+        // Coalesce notifications until the STA consumes the single capture buffer.
         subscription = pool.FrameArrived(auto_revoke, [window = dispatcher, queued = pending](auto&&, auto&&) {
             if (!queued->exchange(true) && !PostMessageW(window, WM_APP, 0, 0))
                 queued->store(false);
@@ -200,9 +239,14 @@ struct PreviewStream {
         const int left = GetSystemMetrics(SM_XVIRTUALSCREEN) - w - 64;
         if (!SetWindowPos(host.window, nullptr, left, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER))
             throw_last_error();
-        pool.Recreate(captureDevice, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, {w, h});
+        trimOutputs(0);
+        pool.Recreate(device->capture, DirectXPixelFormat::B8G8R8A8UIntNormalized, captureFrames, {w, h});
         host.width = w;
         host.height = h;
+        // The only buffer can still hold a pre-layout frame when the page
+        // settles. Request a fresh capture once if updates stop after resize.
+        refreshAfter = GetTickCount64() + 80;
+        SetTimer(dispatcher, refreshTimer, 120, nullptr);
         processor = nullptr;
         formats = nullptr;
     }
@@ -223,29 +267,33 @@ struct PreviewStream {
             desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
             desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
             desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-            check_hresult(device.gpu->CreateTexture2D(&desc, nullptr, snapshot.put()));
+            check_hresult(device->gpu->CreateTexture2D(&desc, nullptr, snapshot.put()));
             host.width = w;
             host.height = h;
         }
-        device.ctx->UpdateSubresource(snapshot.get(), 0, nullptr, pixels, w * 4, 0);
+        device->ctx->UpdateSubresource(snapshot.get(), 0, nullptr, pixels, w * 4, 0);
         present(snapshot.get());
     }
 
     void submit() {
         auto frame = pool.TryGetNextFrame();
         if (!frame) return;
-        // Skip stale frames after a delayed animation callback.
-        for (int i = 0; i < 2; ++i) {
-            auto recent = pool.TryGetNextFrame();
-            if (!recent) break;
-            frame = std::move(recent);
-        }
         auto size = frame.ContentSize();
         if (size.Width != int(host.width) || size.Height != int(host.height)) return;
         auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         com_ptr<ID3D11Texture2D> source;
         check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D), source.put_void()));
         present(source.get());
+    }
+
+    // Never wait for the browser or retire a surface it is still displaying.
+    void trimOutputs(unsigned keep) noexcept {
+        while (allocated > keep) {
+            com_ptr<Texture> spare;
+            if (stream->GetAvailableTexture(spare.put()) != S_OK || !spare) break;
+            if (FAILED(stream->CloseTexture(spare.get()))) break;
+            --allocated;
+        }
     }
 
     void present(ID3D11Texture2D* source) {
@@ -259,7 +307,7 @@ struct PreviewStream {
             auto hr = stream->GetAvailableTexture(texture.put());
             if (hr == HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS)) {
                 // A slow consumer can temporarily hold all buffers. Drop the frame.
-                if (allocated >= 6) return;
+                if (allocated >= maxOutputs) return;
                 stage = "allocate";
                 check_hresult(stream->CreateTexture(width, height, texture.put()));
                 ++allocated;
@@ -280,14 +328,17 @@ struct PreviewStream {
         convert(source, target.get());
         stage = "present";
         check_hresult(stream->PresentTexture(texture.get()));
+        lastPresent = GetTickCount64();
+        if (allocated > 1 && !trimScheduled)
+            trimScheduled = SetTimer(dispatcher, 1, trimDelayMs, nullptr) != 0;
     }
 
     com_ptr<ID3D11VideoProcessorEnumerator> formats;
     com_ptr<ID3D11VideoProcessor> processor;
 
     void convert(ID3D11Texture2D* source, ID3D11Texture2D* target) {
-        auto video = device.gpu.as<ID3D11VideoDevice>();
-        auto context = device.ctx.as<ID3D11VideoContext>();
+        auto video = device->gpu.as<ID3D11VideoDevice>();
+        auto context = device->ctx.as<ID3D11VideoContext>();
         if (!processor) {
             D3D11_TEXTURE2D_DESC desc{};
             source->GetDesc(&desc);
@@ -325,12 +376,15 @@ struct PreviewStream {
         auto hr = context->VideoProcessorBlt(processor.get(), output.get(), 0, 1, &v);
         check_hresult(mutex->ReleaseSync(0));
         check_hresult(hr);
-        device.ctx->Flush();
+        device->ctx->Flush();
     }
 
     ~PreviewStream() {
         try { closeCapture(); } catch (...) {}
-        if (dispatcher) DestroyWindow(dispatcher);
+        if (dispatcher) {
+            if (trimScheduled) KillTimer(dispatcher, 1);
+            DestroyWindow(dispatcher);
+        }
         if (stream) {
             stream->remove_StartRequested(token);
             stream->Stop();

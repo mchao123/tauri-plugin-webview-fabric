@@ -63,7 +63,7 @@ pub enum KeepAlive {
 }
 impl Default for KeepAlive {
     fn default() -> Self {
-        Self::Millis(30000)
+        Self::Millis(5_000)
     }
 }
 impl KeepAlive {
@@ -95,20 +95,23 @@ impl UserProfile {
         {
             return Err(err("INVALID_PROFILE"));
         }
+        if matches!(self, Self::Custom(_)) && !supports_profiles() {
+            return Err(err("UNSUPPORTED_CUSTOM_PROFILE"));
+        }
         Ok(())
     }
 }
 
-// Escape capitals so case-insensitive Windows filesystems keep distinct accounts apart.
-fn profile_folder(name: &str) -> String {
-    let mut folder = String::from("profile-");
-    for c in name.chars() {
-        if c.is_ascii_uppercase() {
-            folder.push('~');
-        }
-        folder.push(c);
-    }
-    folder
+// This mapping is part of the persistent storage format.
+fn custom_profile_id(name: &str) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::new()
+        .chain_update(b"webview-fabric/custom/")
+        .chain_update(name)
+        .finalize();
+    let mut id = [0; 16];
+    id.copy_from_slice(&hash[..16]);
+    id
 }
 
 fn supports_profiles() -> bool {
@@ -158,16 +161,18 @@ fn check_directory(path: &std::path::Path) -> Result<()> {
     }
 }
 
-// The lock stays outside the WebView2 directory so cleanup can hold it throughout deletion.
+// Serialize offline clearing against native creation across app instances.
 fn profile_lock(root: &std::path::Path, name: &str, exclusive: bool) -> Result<std::fs::File> {
-    let path = root.join(profile_folder(name));
-    check_directory(&path)?;
+    let path = root.join(format!(
+        "{:032x}.lock",
+        u128::from_be_bytes(custom_profile_id(name))
+    ));
     let file = std::fs::File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path.with_extension("lock"))
+        .open(path)
         .map_err(native)?;
     let result = if exclusive {
         file.try_lock()
@@ -285,8 +290,8 @@ struct Slot {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IdleAction {
-    #[default]
     Close,
+    #[default]
     ReleaseNative,
 }
 
@@ -711,7 +716,7 @@ impl Fabric {
         clear_live_profile(&view, ProfileData::Cookies).await
     }
 
-    /// Clear a live custom profile in place, or remove its directory when closed.
+    /// Clear only the named profile, even when its last view has closed.
     pub async fn clear_custom_profile(&self, name: &str) -> Result<()> {
         let profile = UserProfile::Custom(name.to_owned());
         profile.validate()?;
@@ -732,34 +737,40 @@ impl Fabric {
                 return clear_live_profile(&view, ProfileData::All).await;
             }
         }
-        let app = self.0.clone();
-        let name = name.to_owned();
-        tauri::async_runtime::spawn_blocking(move || {
-            let root = profile_root(&app)?;
-            let _lock = profile_lock(&root, &name, true)?;
-            let path = root.join(profile_folder(&name));
-            // Wait for WebView2 to release open handles before touching any files.
-            let pending = path.with_extension("deleting");
-            check_directory(&pending)?;
-            if pending.try_exists().map_err(native)? {
-                std::fs::remove_dir_all(&pending).map_err(native)?;
-            }
-            if !path.try_exists().map_err(native)? {
-                return Ok(());
-            }
-            for attempt in 0..=50 {
-                match std::fs::rename(&path, &pending) {
-                    Ok(()) => return std::fs::remove_dir_all(&pending).map_err(native),
-                    Err(e) if attempt < 50 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
-                        std::thread::sleep(Duration::from_millis(100))
-                    }
-                    Err(e) => return Err(native(e)),
-                }
-            }
-            Err(err("PROFILE_IN_USE"))
-        })
-        .await
-        .map_err(native)?
+        let _lock = profile_lock(&profile_root(&self.0)?, name, true)?;
+        let id = custom_profile_id(name);
+        if !self
+            .0
+            .fetch_profile_identifiers()
+            .await
+            .map_err(native)?
+            .contains(&id)
+        {
+            return Ok(());
+        }
+        // The shared browser can keep profile files open. Clear through WebView2.
+        let window = self
+            .0
+            .windows()
+            .into_iter()
+            .find(|(label, _)| !self.reg().closing.lock().unwrap().contains(label))
+            .ok_or(err("NATIVE_UNAVAILABLE"))?
+            .1;
+        let builder = WebviewBuilder::new(
+            format!("wf-clear-{}", serial()),
+            WebviewUrl::External(tauri::Url::parse("about:blank").map_err(native)?),
+        )
+        .profile_identifier(id)
+        .focused(false);
+        let view = window
+            .add_child(
+                builder,
+                LogicalPosition::new(-2., 0.),
+                LogicalSize::new(1., 1.),
+            )
+            .map_err(native)?;
+        let result = clear_live_profile(&view, ProfileData::All).await;
+        result.and(view.close().map_err(native))
     }
 
     pub async fn close(&self, id: &str) -> Result<()> {
@@ -966,9 +977,7 @@ impl Fabric {
                     None => builder,
                 }
             }
-            UserProfile::Custom(name) => {
-                builder.data_directory(profile_root(&self.0)?.join(profile_folder(name)))
-            }
+            UserProfile::Custom(name) => builder.profile_identifier(custom_profile_id(name)),
         }
         .focused(false)
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
@@ -1703,6 +1712,11 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             }
         })
         .on_event(|app, event| {
+            #[cfg(fabric_texture)]
+            if matches!(event, RunEvent::Exit) {
+                crate::texture::stop_all();
+                return;
+            }
             let RunEvent::WindowEvent { label, event, .. } = event else {
                 return;
             };
@@ -1847,12 +1861,13 @@ mod tests {
     }
 
     #[test]
-    fn profiles_default_to_isolation_and_validate_custom_directories() {
+    fn profiles_default_to_isolation_and_validate_custom_names() {
         let options: PageOptions = serde_json::from_value(json!({"id":"x","url":"/"})).unwrap();
         assert_eq!(options.profile, UserProfile::Ephemeral);
         let custom: UserProfile = serde_json::from_value(json!({"custom":"work-1"})).unwrap();
         assert!(custom.validate().is_ok());
-        assert!(!profile_folder("Work").eq_ignore_ascii_case(&profile_folder("work")));
+        assert_ne!(custom_profile_id("Work"), custom_profile_id("work"));
+        assert_eq!(options.idle_action, IdleAction::ReleaseNative);
         for name in ["", "../escape", "a/b", "C:", "."] {
             assert!(UserProfile::Custom(name.into()).validate().is_err());
         }
@@ -1861,7 +1876,7 @@ mod tests {
     #[test]
     fn keep_alive_uses_milliseconds_and_boolean_policies() {
         let options: PageOptions = serde_json::from_value(json!({"id":"x","url":"/"})).unwrap();
-        assert_eq!(options.keep_alive.delay(), Some(30_000));
+        assert_eq!(options.keep_alive.delay(), Some(5_000));
         for (value, expected) in [
             (json!(true), None),
             (json!(false), Some(0)),

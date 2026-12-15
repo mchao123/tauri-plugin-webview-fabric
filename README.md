@@ -7,6 +7,8 @@ English · [简体中文](./README.zh-CN.md)
 
 Mount a native Tauri child WebView in a DOM element, draw app UI over it, and move the same running page between windows.
 
+**Upgrading to 0.4.0** Upgrade the npm package and Rust crate together. Custom accounts now use named WebView2 profiles (101+) that can share browser and GPU processes. Sign in again after upgrading. Legacy directories remain untouched. Idle pages now release their native view after 5 seconds and keep the logical page and listeners. To restore the previous idle behavior, set `keepAlive: 30_000` and `idleAction: "close"`.
+
 **Fixed in 0.3.3** Mounting a WebView now preserves container positioning even when CSS loads or classes change after mounting.
 
 **Fixed in 0.3.2** Shared texture previews keep the same video track as overlays appear and disappear. This reduces flicker during transitions and fixes cases where the native WebView remained above an overlay.
@@ -103,7 +105,7 @@ const mount = await page.mount(element, {
 
 `displayMode: "auto"` keeps the native WebView visible while unobstructed. With shared textures, the plugin uses the same WebView2 snapshot API as the Canvas preview to capture only the child WebView. A worker decodes each JPEG for upload to the existing texture stream. Updates target 15 FPS and skip missed intervals. Choose `previewBackend: "jpeg"` to disable snapshots during native display.
 
-When covered or clipped, the child WebView moves to an offscreen window and capture switches to that window without the 15 FPS limit. Normal transitions retain the same video track. Hiding or unmounting releases the stream. If native capture is unavailable, the plugin tries offscreen capture when preview starts. Use `displayMode: "preview"` for a persistent preview.
+When covered or clipped, the child WebView moves to an offscreen window and capture switches to that window without the 15 FPS limit. Normal transitions retain the same video track. Fabric releases the texture stream and keeps the page mounted when the mount leaves the viewport, has `visibility: hidden`, or has zero opacity on itself or an ancestor. To release the native view immediately, create the page with `keepAlive: false` and call `await mount.unmount()`. Remounting reloads the page. If native capture is unavailable, the plugin tries offscreen capture when preview starts. Use `displayMode: "preview"` for a persistent preview.
 
 - `auto` (default) prefers shared textures and falls back to JPEG when unavailable, on startup failure or when the video track ends.
 - `texture` requires shared textures and reports `TEXTURE_UNAVAILABLE` on failure. It never falls back to JPEG.
@@ -111,23 +113,19 @@ When covered or clipped, the child WebView moves to an offscreen window and capt
 
 `mount.previewBackend` holds the configured policy across `moveTo()`. Read `mount.activePreviewBackend` for the current backend (`"texture"`, `"jpeg"` or `null` when inactive). With forced textures, explicit preview requests can reject. If automatic occlusion triggers a failure, Fabric reports it through `WebviewFabric.on("error", handler)` and hides the preview. Native display resumes when the mount is clear.
 
+Texture streams on the same WebView2 UI thread share a D3D11 device and immediate context. Each stream owns its frame pool and output textures. The plugin releases its device reference when the last stream closes. Each offscreen preview uses one capture buffer and up to three output textures. Fabric skips a frame if all three outputs are busy and retires returned textures on resize. GPU previews submit new capture frames directly without comparing pixels or retaining a frame for replay. After 500 ms without a submission, the next timer check tries to trim the pool to one output. Textures still in use by the browser are retained. Hiding the mount stops submissions and releases the stream immediately, independently of the five-second idle delay.
+
 Shared textures require Windows Graphics Capture, D3D11 video processing and the experimental WebView2 TextureStream API. Build with MSVC, C++20 and a Windows SDK with C++/WinRT. The default policy can still use JPEG when texture support fails to compile. NV12 conversion may affect fine colored text.
 
 In texture-enabled builds, plugin `init()` sets the process-wide `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` to `--enable-features=msWebView2TextureStream` only when unset. This affects subsequent WebView2 environments in the process. Apps with custom arguments must merge the feature switch before creating the first WebView2 environment.
-
-#### Shared texture benchmark
-
-On Windows 11 with WebView2 159.0.4402.55 and a 165 Hz display, a release build rendered a 1920 × 1080 preview. The receiver recorded 164.77 FPS for changing colors and 164.78 FPS for a gradient moving over dense text, each measured for five seconds. No new frames arrived during two seconds of inactivity.
-
-These figures count receiver-side `requestVideoFrameCallback` callbacks. Results depend on hardware and page content. Run `npm run test:desktop -- --texture-stream --release` from the repository root to reproduce the test.
 
 ## Installation
 
 From the Tauri app root, install both packages.
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.3
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3.3
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.4.0
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.4.0
 ```
 
 For local development, run `npm ci` in the plugin checkout. Use its directory as the npm dependency and a Cargo path dependency in `src-tauri/Cargo.toml`.
@@ -170,7 +168,7 @@ await WebviewFabric.create({ id: "work", url, profile: { custom: "work" } });
 
 - Omit `profile` or pass `"ephemeral"` for a separate InPrivate profile per native WebView (WebView2 101+). Moves and keep-alive preserve the session. Rebuilding uses a fresh profile. WebView2 manages private browsing data and can retain runtime files and profile directories. The plugin does not scan or delete them.
 - `"main"` shares same-origin cookies and local storage with the configured `main` window, falling back to the first configured window. It must exist at native startup.
-- `{ custom: "work" }` persists under `webview-fabric/profile-work` in the app local data directory. Identical names share data. Use 1 to 64 ASCII letters, digits, underscores or hyphens. Names are case-sensitive.
+- `{ custom: "work" }` uses a named WebView2 profile in the default app data directory (WebView2 101+). Identical names share data. Different names isolate cookies and local storage while allowing browser and GPU process sharing. **Breaking change** — Existing per-account directories are neither migrated nor deleted. Sign in again after upgrading. Use 1 to 64 ASCII letters, digits, underscores or hyphens. Names are case-sensitive.
 
 **Manage cookies**
 
@@ -214,12 +212,12 @@ Grant `webview-fabric:allow-clear-custom-profile` to a trusted window's capabili
 await WebviewFabric.clearCustomProfile("work");
 ```
 
-For open profiles this waits for WebView2 to clear browsing data across all pages sharing that profile. Pages stay mounted. In-memory state may require a reload and scripts can write new data. For closed profiles it removes the custom data directory. Missing directories succeed. Another process may cause `PROFILE_IN_USE`. Only custom names are accepted. Main and private sessions are unaffected.
+For open profiles this waits for WebView2 to clear browsing data across all pages sharing that profile. Pages stay mounted. In-memory state may require a reload and scripts can write new data. Clearing an existing closed profile requires a host window. Fabric temporarily opens a blank WebView to clear browsing data and retains the profile directory. Legacy directories are untouched. Another process may cause `PROFILE_IN_USE`. Only custom names are accepted. Main and private sessions are unaffected.
 
 | `keepAlive`                | When the page has no active mount                                                          |
 | -------------------------- | ------------------------------------------------------------------------------------------ |
-| Omitted or positive number | Default 30,000 ms. The timer starts at creation or unmount. A successful mount cancels it. |
-| `false` or `0`             | Close immediately on unmount. The initial mount can still happen.                          |
+| Omitted or positive number | Default 5,000 ms. The timer starts when the native view becomes idle. Mounting cancels it. |
+| `false` or `0`             | Run the idle action immediately on unmount. The initial mount can still happen. |
 | `true`                     | Retain until explicit close or process exit.                                               |
 
 `await page.close()` releases the whole page. Reusing its ID creates a new instance. Hidden pages may continue playing audio.
@@ -230,7 +228,7 @@ On a normal window close, Fabric tries the most recent valid container, then par
 
 **Migration from 0.2.0** — Every create, get, getOrCreate and list entry has its own handle. Compare `id` and `generation` for identity. Navigation and snapshots are shared. Dispose each component's handle to remove its listeners, hooks, mounts, dynamic scripts and leases. A disposed handle rejects new work with `HANDLE_DISPOSED`. Global listeners need their own unsubscribe. Both `page.close()` and `WebviewFabric.close(id, { generation })` close the shared page.
 
-A mount, lease or active load prevents idle collection. Each `acquire()` returns an independent, idempotent release function. The table above describes the default `idleAction: "close"`. Choose `"release-native"` to keep the logical page and listeners after collection. Explicitly close it when the business object is deleted. Watch `nativeCreated` and `nativeDestroyed` and compare `page.nativeGeneration` to detect rebuilds. A running host window is required. Use `preload: true` for immediate background loading with positive or permanent keep-alive. Leave it off to subscribe before the first load.
+A mount, lease or active load prevents idle collection. Each `acquire()` returns an independent, idempotent release function. The default `idleAction: "release-native"` releases the native view and keeps the logical page and listeners. Remounting reloads the initial URL. Call `page.close()` when the business object is deleted. Set `idleAction: "close"` to restore automatic closure of the whole page. Watch `nativeCreated` and `nativeDestroyed` and compare `page.nativeGeneration` to detect rebuilds. A running host window is required. Use `preload: true` for immediate background loading with positive or permanent keep-alive. Leave it off to subscribe before the first load.
 
 ```ts
 const origin = "https://example.com";
@@ -238,7 +236,7 @@ const page = await WebviewFabric.create({
   id: "reader",
   url: origin,
   idleAction: "release-native",
-  keepAlive: 30_000,
+  keepAlive: 5_000,
   messaging: { allowedOrigins: [origin] },
   initializationScripts: [{
     allowedOrigins: [origin],
@@ -334,6 +332,9 @@ cargo test --locked
 cargo clippy --all-targets --all-features --locked -- -D warnings
 npm test
 npm run test:desktop
+npm run test:desktop -- --backend
+npm run test:desktop -- --fallback
+npm run test:desktop -- --many
 ```
 
-The desktop test launches hidden Windows WebViews and a temporary local HTTP server.
+The desktop tests use real WebViews and a temporary local HTTP server. The texture checks (`--backend`) and 12-view lifecycle test (`--many`) show a test window. Use `--fallback` to verify JPEG fallback.

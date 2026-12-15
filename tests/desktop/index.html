@@ -42,7 +42,7 @@
     } else {
       const url = "http://127.0.0.1:" + (await invoke("port"));
       const options = {
-        id: "worker", url, idleAction: "release-native", keepAlive: 100,
+        id: "worker", url, keepAlive: 100,
         messaging: { allowedOrigins: [url] },
         initializationScripts: [{
           allowedOrigins: [url],
@@ -283,7 +283,8 @@
       rules.remove();
       await current.unmount();
       assert(getComputedStyle(target).position === "static", "position not restored");
-      assert(!(await f.has("instant")), "immediate release");
+      assert((await f.get("instant")).state === "logical", "immediate native release");
+      await instant.close();
       const pin = await f.create({ id: "pin", url, keepAlive: true });
       target.style.position = "absolute";
       const first = await pin.mount(target);
@@ -299,7 +300,7 @@
       await check("DOM removal", () => !moved.active);
       assert(await f.has("pin"), "permanent release");
       await pin.close();
-      const idle = await f.create({ id: "idle", url, keepAlive: 120 });
+      const idle = await f.create({ id: "idle", url, keepAlive: 120, idleAction: "close" });
       await check("idle timeout", () => idle.state === "closed");
       for (const remaining of await f.list()) await remaining.close();
       localStorage.setItem("fabric-test", "host");
@@ -329,6 +330,9 @@
       );
       await f.clearCustomProfile("test");
       const saved = await probe("saved", custom, "empty");
+      await f.clearCustomProfile("Test");
+      const sibling = await probe("sibling", { custom: "Test" }, "empty");
+      assert(await invoke("shared_browser"), "expected one shared browser");
       const live = await saved.mount(target);
       const key = { name: "fabric-theme", path: "/" };
       const theme = () => saved.getCookie(key.name);
@@ -354,12 +358,16 @@
       await saved.navigate("/probe.html?cleared");
       await check("live data cleared", () => saved.title === "cleared-empty");
       await saved.close();
-      await check("custom storage release", () => invoke("custom_storage_released"));
+
       await (await probe("reopened", custom, "child")).close();
       await (await probe("write-again", custom, "empty")).close();
       await f.clearCustomProfile("test");
       await f.clearCustomProfile("test");
       await (await probe("cleared", custom, "empty")).close();
+      await sibling.navigate("/probe.html?check");
+      await check("sibling storage preserved", () => sibling.title === "child");
+      await sibling.close();
+      await f.clearCustomProfile("Test");
       await f.clearCustomProfile("test");
       const persist = await f.create({ id: "persist", url, keepAlive: true });
       await persist.mount(target);

@@ -1,0 +1,50 @@
+<style>
+  body { margin:0; display:grid; grid-template-columns:repeat(4,176px) }
+  section { width:176px; height:144px }
+</style>
+<script type="importmap">
+  { "imports": { "@tauri-apps/api/core": "./api/core.js" } }
+</script>
+<script type="module">
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  if (!location.search) run().catch(e => invoke("finish", {message:String(e) + " " + e.stack}));
+  async function run() {
+    const { WebviewFabric } = await import("./index.js");
+    await invoke("show_test_window");
+    const url = "http://127.0.0.1:" + await invoke("port");
+    const views = [];
+    const options = {displayMode:"preview", previewBackend:"texture"};
+    async function until(label, predicate) {
+      for (let i = 0; i < 500; i++) {
+        if (views.every(predicate)) return;
+        await wait(20);
+      }
+      throw Error(label);
+    }
+    const live = ({mount, element}) => mount.activePreviewBackend === "texture" &&
+      element.querySelector("video")?.videoWidth > 0;
+    for (let i = 0; i < 12; i++) {
+      const id = "many-" + i;
+      const page = await WebviewFabric.create({id, url, profile:{custom:id}, keepAlive:false});
+      const element = document.body.appendChild(document.createElement("section"));
+      const mount = await page.mount(element, options);
+      views.push({page, element, mount});
+    }
+    await until("initial streams", live);
+    document.body.style.opacity = "0";
+    await until("hide", ({mount, element}) => mount.presentation === "hidden" &&
+      !element.querySelector("video")?.srcObject);
+    document.body.style.opacity = "";
+    await until("restore", live);
+    await Promise.all(views.map(({mount}) => mount.unmount()));
+    await until("release", ({page}) => !page.info.nativeCreated);
+    if ((await invoke("children")).length) throw Error("native children still open");
+    await Promise.all(views.map(async view => {
+      view.mount = await view.page.mount(view.element, options);
+    }));
+    await until("recreated", live);
+    // Exercise application exit with all streams still active.
+    await invoke("finish", {message:"PASS"});
+  }
+</script>

@@ -3159,13 +3159,14 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-webview-fabric"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "cc",
  "getrandom 0.4.3",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-plugin",
  "tokio",

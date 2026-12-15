@@ -66,6 +66,7 @@ export interface PageMessage {
 
 export interface PageOptions {
   preload?: boolean;
+  /** Defaults to "release-native", keeping the logical page and listeners. */
   idleAction?: "close" | "release-native";
   initializationScripts?: readonly InitScript[];
   messaging?: FramePolicy;
@@ -73,6 +74,7 @@ export interface PageOptions {
   url: string;
   /** Defaults to an isolated session per native WebView. */
   profile?: UserProfile;
+  /** Idle delay in milliseconds (default 5000). True keeps the native view alive. */
   keepAlive?: boolean | number;
 }
 export interface PageInfo extends Required<

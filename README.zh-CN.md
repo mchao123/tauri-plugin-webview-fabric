@@ -7,6 +7,8 @@
 
 把 Tauri 原生子 WebView 挂到 DOM 容器中，在网页上方显示应用自己的菜单和弹窗，还能把正在运行的页面移到另一个窗口。
 
+**升级到 0.4.0** 请同时升级 npm 和 Rust 包。自定义账号改用 WebView2 命名配置（需 101+），可共享浏览器和 GPU 进程。旧目录不会迁移或删除，升级后需重新登录。页面空闲 5 秒后默认释放原生实例，保留逻辑页面及监听。如需恢复旧版空闲行为，请设置 `keepAlive: 30_000` 和 `idleAction: "close"`。
+
 **0.3.3 修复** 挂载 WebView 后，即使样式表延迟加载或容器切换 CSS 类，自动添加的相对定位也不会覆盖容器的定位样式。
 
 **0.3.2 修复** 遮挡出现和消失时，共享纹理预览沿用同一条视频轨道，减少切换闪烁，并修复原生 WebView 仍盖住弹层的问题。
@@ -103,7 +105,7 @@ const mount = await page.mount(element, {
 
 指定 `displayMode: "auto"` 时，无遮挡就显示原生 WebView。启用共享纹理后，插件复用 Canvas 预览的 WebView2 截图接口，只截取子 WebView，在后台解码 JPEG 并上传到同一条纹理流。目标为 15 FPS，处理较慢时跳过错过的更新。选择 `previewBackend: "jpeg"` 可关闭原生显示期间的截图。
 
-遮挡或裁剪时，插件将子 WebView 移到离屏窗口，切换捕获源并解除 15 FPS 限制。正常切换保留同一视频轨道，隐藏或卸载会释放流。原生捕获不可用时，进入预览再尝试启动离屏捕获。需要持续预览时使用 `displayMode: "preview"`。
+遮挡或裁剪时，插件将子 WebView 移到离屏窗口，切换捕获源并解除 15 FPS 限制。正常切换保留同一视频轨道，挂载元素完全移出视口、使用 `visibility: hidden`、自身或祖先透明度为零时，插件会释放纹理流，保留网页和挂载。需要立即释放原生实例时，创建页面时设置 `keepAlive: false`，然后调用 `await mount.unmount()`，再次挂载会重新加载。原生捕获不可用时，进入预览再尝试启动离屏捕获。需要持续预览时使用 `displayMode: "preview"`。
 
 - `auto`（默认）优先共享纹理，接口不可用、启动失败或视频轨道结束时回退到 JPEG。
 - `texture` 强制共享纹理，失败时报告 `TEXTURE_UNAVAILABLE`，不会切换到 JPEG。
@@ -111,23 +113,19 @@ const mount = await page.mount(element, {
 
 `mount.previewBackend` 是配置值，`moveTo()` 会保留它。`mount.activePreviewBackend` 是正在使用的 `"texture"` 或 `"jpeg"`，无活动预览时为 `null`。强制纹理时，显式请求预览的 Promise 可能拒绝。自动遮挡触发的失败通过 `WebviewFabric.on("error", handler)` 报告，预览隐藏，遮挡解除后恢复原生显示。
 
+同一 UI 线程的纹理流共享 D3D11 设备和即时上下文。每路离屏预览独立使用 1 帧采集缓冲，最多分配 3 张输出纹理。若三张纹理均被占用，插件会跳过本帧。GPU 预览直接提交采集到的新帧，不比对画面、不保留采集帧用于重发。连续 500 毫秒没有提交新帧后，下次定时检查会尝试将输出纹理缩至 1 张。浏览器仍在使用的纹理会保留。完全隐藏后停止写入，释放纹理流，不等待 5 秒保活期。
+
 共享纹理依赖 Windows Graphics Capture、D3D11 视频处理和 WebView2 实验性 TextureStream 接口。使用 MSVC、C++20 和带 C++/WinRT 的 Windows SDK 构建。编译时无法启用纹理时，默认策略仍可使用 JPEG。NV12 转换可能影响彩色细字。
 
 支持纹理的构建会在插件 `init()` 时检查进程环境变量 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`。只有变量未设置时才写入 `--enable-features=msWebView2TextureStream`，影响进程中随后创建的 WebView2 环境。已有自定义参数的应用需在创建第一个 WebView2 环境前自行合并此开关。
-
-#### 共享纹理实测
-
-在 Windows 11、WebView2 159.0.4402.55、165 Hz 显示器上，以 Release 构建测试 1920 × 1080 预览。连续变色和密集文字上的移动渐变条各测 5 秒，接收端分别记录到 164.77 和 164.78 FPS。静止 2 秒内没有新帧。
-
-这里统计的是接收端的 `requestVideoFrameCallback` 回调。实际结果受硬件和页面内容影响。在仓库根目录运行 `npm run test:desktop -- --texture-stream --release` 可复测。
 
 ## 安装与接入
 
 在 Tauri 应用根目录安装前端和 Rust 两个包。
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.3.3
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.3.3
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.4.0
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.4.0
 ```
 
 本地开发时，先在插件目录执行 `npm ci`，再用本地目录安装 npm 依赖，并在 `src-tauri/Cargo.toml` 中通过 `path` 引用插件。
@@ -175,7 +173,7 @@ await WebviewFabric.create({ id: "work", url, profile: { custom: "work" } });
 
 - 省略或传 `"ephemeral"` 时，每个原生 WebView 使用独立 InPrivate 配置。移动和保活期间保留会话，销毁后重建使用新配置。需要 WebView2 101+。浏览数据由内核管理，插件不扫描或删除一次性目录。WebView2 仍可能保留运行文件和配置目录。
 - `"main"` 共享主窗口的同源 Cookie 和本地存储。优先选择配置中标签为 `main` 的窗口，否则使用配置中的首个窗口。首次启动原生实例时该窗口必须存在。
-- `{ custom: "work" }` 持久化到应用本地数据目录下的 `webview-fabric/profile-work`。同名共享，不同目录隔离。名称限 1–64 个英文字母、数字、下划线或连字符，区分大小写。
+- `{ custom: "work" }` 使用应用默认数据目录中的 WebView2 命名配置（需 WebView2 101+）。同名共享登录状态，不同名称隔离 Cookie 和本地存储，同时可共享浏览器和 GPU 进程。**破坏性变更**：旧版独立目录不会自动迁移或删除，升级后需重新登录。名称限 1–64 个英文字母、数字、下划线或连字符，区分大小写。
 
 **管理 Cookie**
 
@@ -221,12 +219,12 @@ if let Some(doc) = info.document.document_id.as_deref() {
 await WebviewFabric.clearCustomProfile("work");
 ```
 
-打开时通过 WebView2 清除所有共享该配置的页面的浏览数据，等待内核完成，保持页面挂载。页面内存中的登录界面可能需要刷新，运行中的脚本也可能再次写入数据。关闭后调用会删除该自定义数据目录，目录不存在时直接成功。其他进程独占时可能返回 `PROFILE_IN_USE`。此方法只接受自定义名称，不会清理主窗口或一次性会话。
+打开时通过 WebView2 清除所有共享该配置的页面的浏览数据，等待内核完成，保持页面挂载。页面内存中的登录界面可能需要刷新，运行中的脚本也可能再次写入数据。关闭后清理已有配置需要可用宿主窗口，插件会临时创建空白 WebView 清除浏览数据，保留配置目录。旧版独立目录不受影响。其他进程独占时可能返回 `PROFILE_IN_USE`。此方法只接受自定义名称，不会清理主窗口或一次性会话。
 
 | keepAlive    | 无挂载时的行为                                                       |
 | ------------ | -------------------------------------------------------------------- |
-| 省略或正整数 | 默认 30 秒，单位毫秒。从创建或解除活动挂载开始计时，挂载成功取消计时 |
-| false 或 0   | 第一次卸载后立即关闭，允许先创建再挂载                               |
+| 省略或正整数 | 默认 5000 毫秒（5 秒）。原生实例空闲后开始计时，挂载成功取消计时 |
+| false 或 0   | 卸载后立即执行空闲回收，允许先创建再挂载                               |
 | true         | 保留到显式关闭或进程结束                                             |
 
 没有历史容器时，正常关闭窗口会将页面暂存到其他可用窗口。隐藏的页面仍可能播放音频。最后一个窗口关闭会释放原生实例。如果应用自行阻止进程退出，再次挂载会重新加载初始 URL，网页内存、表单和历史记录不会恢复。直接销毁窗口会跳过关闭请求钩子和迁移。进程退出后不持久化。
@@ -237,7 +235,7 @@ await WebviewFabric.clearCustomProfile("work");
 
 **从 0.2.0 升级**时请用 `id` 和 `generation` 比较页面身份。每次 `create`、`get`、`getOrCreate` 和 `list` 都返回独立句柄。同代句柄共享导航和状态。组件退出时调用 `dispose()`，只撤销本句柄的监听、钩子、挂载、动态脚本和保活凭证。已释放句柄的新操作会收到 `HANDLE_DISPOSED`。全局监听需单独注销。`page.close()` 和 `WebviewFabric.close(id, { generation })` 都会关闭所有窗口共享的页面。
 
-有效挂载、任务凭证和进行中的加载会阻止空闲回收。每次 `acquire()` 返回独立、可重复调用的释放函数。上表对应默认的 `idleAction: "close"`。选择 `"release-native"` 后，回收时保留逻辑页面及监听，业务对象删除时请显式关闭。可监听 `nativeCreated` 和 `nativeDestroyed`，通过 `page.nativeGeneration` 判断实例是否重建。后台运行需要至少一个可用宿主窗口。`preload: true` 会立即后台加载，需使用正数或永久保活。需要接收首次加载消息时保持默认懒加载，先订阅再唤醒。
+有效挂载、任务凭证和进行中的加载会阻止空闲回收。每次 `acquire()` 返回独立、可重复调用的释放函数。默认的 `idleAction: "release-native"` 仅释放原生实例，保留逻辑页面及监听。再次挂载会重新加载初始 URL。业务对象删除时请显式调用 `page.close()`。如需恢复旧版自动关闭整个页面的行为，请设置 `idleAction: "close"`。可监听 `nativeCreated` 和 `nativeDestroyed`，通过 `page.nativeGeneration` 判断实例是否重建。后台运行需要至少一个可用宿主窗口。`preload: true` 会立即后台加载，需使用正数或永久保活。需要接收首次加载消息时保持默认懒加载，先订阅再唤醒。
 
 ```ts
 const origin = "https://example.com";
@@ -245,7 +243,7 @@ const page = await WebviewFabric.create({
   id: "reader",
   url: origin,
   idleAction: "release-native",
-  keepAlive: 30_000,
+  keepAlive: 5_000,
   messaging: { allowedOrigins: [origin] },
   initializationScripts: [{
     allowedOrigins: [origin],
@@ -339,6 +337,9 @@ cargo test --locked
 cargo clippy --all-targets --all-features --locked -- -D warnings
 npm test
 npm run test:desktop
+npm run test:desktop -- --backend
+npm run test:desktop -- --fallback
+npm run test:desktop -- --many
 ```
 
-桌面测试启动隐藏的真实窗口和临时本地 HTTP 服务。
+桌面测试使用真实 WebView 和临时本地 HTTP 服务。`--backend` 验证纹理渲染，`--many` 验证 12 路并发生命周期，两者会显示测试窗口。`--fallback` 验证 JPEG 回退。

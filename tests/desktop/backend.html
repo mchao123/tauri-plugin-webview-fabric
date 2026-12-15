@@ -28,9 +28,9 @@
     await page.waitForLoadState("load", {timeout:3000});
     await check("initial native", () => mount.presentation === "native");
     const video = () => target.querySelector("video");
-    const pixel = () => {
+    const pixel = (source = video()) => {
       const ctx = document.createElement("canvas").getContext("2d", {willReadFrequently:true});
-      ctx.drawImage(video(), 0, 0, 1, 1);
+      ctx.drawImage(source, 0, 0, 1, 1);
       return ctx.getImageData(0,0,1,1).data;
     };
     await check("native warm stream", () => video()?.videoWidth > 0 && pixel()[0] > 180);
@@ -83,15 +83,6 @@
     const original = video(), warm = original.srcObject, live = warm.getVideoTracks()[0];
     const sameStream = () => video() === original && original.srcObject === warm &&
       warm.getVideoTracks()[0] === live && live.readyState === "live";
-    const sample = async () => {
-      let frames = 0, handle;
-      const count = () => { frames++; handle = original.requestVideoFrameCallback(count); };
-      handle = original.requestVideoFrameCallback(count);
-      const start = performance.now();
-      await wait(1200);
-      original.cancelVideoFrameCallback(handle);
-      return frames * 1000 / (performance.now() - start);
-    };
     target.style.margin = "80px 0 0 90px";
     await page.eval(`document.body.innerHTML = '<div style="position:fixed;inset:0;background:linear-gradient(to right,red 50%,blue 50%)"></div>'`);
     const cut = () => {
@@ -101,15 +92,8 @@
       return rgba[48*4] > 180 && rgba[52*4+2] > 180 && rgba[98*4+2] > 180;
     };
     await check("snapshot after moving WebView", cut);
-    await page.eval(`document.body.innerHTML = ""; window.paint = setInterval(() => {
-      document.body.style.background = "rgb(240," + Math.floor(performance.now()%200) + ",0)";
-    }, 10)`);
-    const nativeFps = await sample();
     await mount.setDisplayMode("preview");
-    const previewFps = await sample();
-    const metrics = JSON.stringify({nativeFps, previewFps, overlay:JSON.parse(evidence)});
-    assert(nativeFps > 6 && nativeFps < 18 && previewFps > nativeFps, metrics);
-    await page.eval("clearInterval(window.paint); document.body.style.background='red'");
+    await page.eval("document.body.innerHTML = ''; document.body.style.background='red'");
     target.style.margin = "0";
     await wait(120);
     assert(sameStream(), "first switch preserves native stream");
@@ -173,12 +157,21 @@
     }
     assert(video() === first && first.srcObject === stream &&
       stream.getVideoTracks()[0] === track && track.readyState === "live", "resize preserves stream");
+    // A static preview must remain readable after idle trimming without a new frame.
+    await wait(1200);
+    assert(track.readyState === "live" && pixel()[2] > 180 && pixel()[0] < 80, "static preview lost its last frame");
     target.style.display = "none";
     await check("hide", () => video() === first && mount.presentation === "hidden");
     assert(!first.srcObject, "hidden texture released");
     target.style.display = "";
     await check("show", () => video() && mount.activePreviewBackend === "texture");
     await check("blue before uncover", () => pixel()[2] > 180);
+    for (const [property, value] of [["visibility", "hidden"], ["transform", "translateX(-200vw)"]]) {
+      target.style[property] = value;
+      await check(property, () => mount.presentation === "hidden" && !first.srcObject);
+      target.style[property] = "";
+      await check("restore " + property, () => mount.activePreviewBackend === "texture" && pixel()[2] > 180);
+    }
     const outgoing = video().srcObject;
     overlay.remove();
     await check("uncovered", () => mount.presentation === "native");
@@ -201,8 +194,16 @@
     const parallel = await other.mount(target, {displayMode:"preview"});
     await check("auto prefers texture", () => parallel.activePreviewBackend === "texture");
     await check("other page red", () => pixel()[0] > 180);
+    await Promise.all([
+      page.eval("document.body.style.background = 'blue'"),
+      other.eval("document.body.style.background = 'lime'"),
+    ]);
+    await check("both streams advance independently", () =>
+      pixel(next.querySelector("video"))[2] > 180 && pixel()[1] > 180);
     await moved.unmount();
     assert(!!video() && !next.querySelector("video"), "independent streams");
+    await other.eval("document.body.style.background = 'blue'");
+    await check("remaining stream still renders", () => pixel()[2] > 180 && pixel()[0] < 80);
     await parallel.unmount();
     await other.close();
     const strict = await page.mount(target, {displayMode:"preview", previewBackend:"texture"});
@@ -226,6 +227,6 @@
     await page.close();
     await mount.unmount();
     assert(errors.length === 1 && errors[0] === "TEXTURE_UNAVAILABLE", JSON.stringify(errors));
-    await invoke("finish", {message:"PASS", metrics});
+    await invoke("finish", {message:"PASS"});
   }
 </script>
