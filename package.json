@@ -1,6 +1,6 @@
 {
   "name": "tauri-plugin-webview-fabric",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "license": "MIT",
   "description": "Manage shared child webviews across Tauri windows",
   "repository": {
@@ -22,7 +22,7 @@
   "scripts": {
     "build": "tsc",
     "prepare": "npm run build",
-    "test": "npm run build && node --test tests/*.mjs",
+    "test": "npm run build && tsc --noEmit --strict --target ES2022 --moduleResolution Bundler --module ESNext tests/api-types.ts && node --test tests/*.mjs",
     "test:desktop": "npm run build && node tests/desktop/run.mjs"
   },
   "peerDependencies": {

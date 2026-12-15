@@ -28,6 +28,7 @@
             "core:default",
             "webview-fabric:default",
             "webview-fabric:allow-clear-custom-profile",
+            "webview-fabric:allow-clear-browsing-data",
             "webview-fabric:allow-list-cookies",
             "webview-fabric:allow-get-cookie",
             "webview-fabric:allow-set-cookie",

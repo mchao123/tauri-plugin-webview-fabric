@@ -124,8 +124,8 @@ const mount = await page.mount(element, {
 在 Tauri 应用根目录安装前端和 Rust 两个包。
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.4.0
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.4.0
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.4.1
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.4.1
 ```
 
 本地开发时，先在插件目录执行 `npm ci`，再用本地目录安装 npm 依赖，并在 `src-tauri/Cargo.toml` 中通过 `path` 引用插件。
@@ -230,6 +230,49 @@ await WebviewFabric.clearCustomProfile("work");
 没有历史容器时，正常关闭窗口会将页面暂存到其他可用窗口。隐藏的页面仍可能播放音频。最后一个窗口关闭会释放原生实例。如果应用自行阻止进程退出，再次挂载会重新加载初始 URL，网页内存、表单和历史记录不会恢复。直接销毁窗口会跳过关闭请求钩子和迁移。进程退出后不持久化。
 
 `page.navigate(url)` 和 `reload()` 可以唤醒原生实例。无实例时 `stop()` 直接完成。可用 `canGoBack` 和 `canGoForward` 判断历史导航是否可用。导航命令完成不代表加载完成。读取 `page.state`、`page.url`、`page.title`、`page.loading` 或 `page.info` 查看状态。
+
+### 导航与浏览历史
+
+```ts
+await page.go("/settings.html", { waitUntil: "load" });
+const { entries, currentIndex } = await page.history.list();
+for (const entry of entries) {
+  console.log(entry.index, entry.title, entry.url, entry.index === currentIndex);
+}
+
+const previous = entries[currentIndex - 1];
+if (previous) await page.go(previous, { waitUntil: "load" });
+const current = await page.history.current();
+await page.history.clear();
+```
+
+`go(url)` 等同于 `navigate(url)`。数字表示相对偏移，`go(-2)` 后退两条，`go(0)` 刷新。`back()`、`forward()`、`reload()` 分别调用 `go(-1)`、`go(1)`、`go(0)`。这些方法均可传入 `{ waitUntil, timeout, signal }`，指定等待阶段后返回 `NavigationResult`。
+
+`index` 从 0 开始，仅用于当前快照。点击列表项时传入完整记录 `page.go(entry)`，即使 URL 重复也能定位。切换页面或重建原生实例后使用旧记录会收到 `STALE_HISTORY_ENTRY`。记录已离开历史栈或偏移越界时返回 `HISTORY_UNAVAILABLE`。监听 `historyChanged` 后可重新读取列表。
+
+`history.clear()` 只保留当前页，前进和后退记录都会清除。加载期间调用会收到 `PAGE_BUSY`，请先等待 `load`。同一页面的所有窗口共享原生历史，实例回收后历史重置。需要跨挂载保留历史时，请使用 `acquire()` 或 `keepAlive: true`。
+
+Rust 端使用 `fabric.get_history(id, generation)`、`clear_history(id, generation)`、`go(id, generation, offset)` 和 `go_to_entry(id, generation, snapshot.native_generation, entry.id)`。Rust 的下标来自 `snapshot.entries.iter().enumerate()`。
+
+### 等待、页面控制与资源回收
+
+```ts
+const off = await page.once("title", event => console.log(event.value));
+await page.waitForURL(/settings/, { timeout: 5000 });
+await page.waitForSelector("#app", { state: "visible" });
+await page.waitForFunction(n => document.links.length >= n, [2]);
+await off();
+
+await page.setZoomFactor(1.25);
+await page.setMuted(true);
+const image = await page.screenshot({ format: "jpeg", quality: 90 });
+```
+
+- 页面和全局的 `once()` 均返回注销函数。用 `page.waitForEvent("title", { filter: e => !!e.value })` 等待下一次匹配事件。等待方法默认超时 30 秒，支持 `signal`。
+- `waitForURL` 匹配完整 URL 字符串或正则表达式。`waitForSelector` 支持 `attached`、`detached`、`visible`（默认）、`hidden`。`waitForFunction` 在文档内反复执行独立函数，直到返回真值。后两者返回 `Promise<void>`。
+- `getZoomFactor()` 和 `isMuted()` 读取当前值。`focus()` 需要活跃挂载。`screenshot()` 返回当前视口的 `Uint8Array`，默认 PNG，JPEG 支持 0–100 的 `quality`。
+- `WebviewFabric.listInfo()` 只返回快照。`releaseNative()` 保留逻辑页面，挂载、加载或持有保活凭证时返回 `PAGE_BUSY`。`recover()` 仅重建已崩溃的页面，恢复后按需重新挂载。
+- 为可信宿主单独授予 `webview-fabric:allow-clear-browsing-data` 后可调用 `await page.clearBrowsingData({ types: ["cache", "localStorage"] })`。可选 `cache`（磁盘缓存）、`cookies`、`localStorage`、`indexedDB`。操作影响当前原生配置的**所有站点和共享窗口**。
 
 ## 后台任务与脚本
 

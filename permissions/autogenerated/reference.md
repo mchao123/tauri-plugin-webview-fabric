@@ -15,6 +15,11 @@ Manage application-wide WebView pages from trusted local windows.
 - `allow-unmount-page`
 - `allow-close-page`
 - `allow-navigate-page`
+- `allow-get-history`
+- `allow-clear-history`
+- `allow-control-page`
+- `allow-screenshot`
+- `allow-manage-native`
 - `allow-apply-presentation`
 - `allow-capture-frame`
 - `allow-forward-mouse`
@@ -113,6 +118,32 @@ Denies the capture_frame command without any pre-configured scope.
 <tr>
 <td>
 
+`webview-fabric:allow-clear-browsing-data`
+
+</td>
+<td>
+
+Enables the clear_browsing_data command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-clear-browsing-data`
+
+</td>
+<td>
+
+Denies the clear_browsing_data command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `webview-fabric:allow-clear-custom-profile`
 
 </td>
@@ -132,6 +163,32 @@ Enables the clear_custom_profile command without any pre-configured scope.
 <td>
 
 Denies the clear_custom_profile command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-clear-history`
+
+</td>
+<td>
+
+Enables the clear_history command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-clear-history`
+
+</td>
+<td>
+
+Denies the clear_history command without any pre-configured scope.
 
 </td>
 </tr>
@@ -184,6 +241,32 @@ Enables the close_page command without any pre-configured scope.
 <td>
 
 Denies the close_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-control-page`
+
+</td>
+<td>
+
+Enables the control_page command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-control-page`
+
+</td>
+<td>
+
+Denies the control_page command without any pre-configured scope.
 
 </td>
 </tr>
@@ -347,6 +430,32 @@ Denies the get_cookie command without any pre-configured scope.
 <tr>
 <td>
 
+`webview-fabric:allow-get-history`
+
+</td>
+<td>
+
+Enables the get_history command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-get-history`
+
+</td>
+<td>
+
+Denies the get_history command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `webview-fabric:allow-get-page`
 
 </td>
@@ -451,6 +560,32 @@ Denies the list_pages command without any pre-configured scope.
 <tr>
 <td>
 
+`webview-fabric:allow-manage-native`
+
+</td>
+<td>
+
+Enables the manage_native command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-manage-native`
+
+</td>
+<td>
+
+Denies the manage_native command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `webview-fabric:allow-mount-page`
 
 </td>
@@ -548,6 +683,32 @@ Enables the resolve_hook command without any pre-configured scope.
 <td>
 
 Denies the resolve_hook command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:allow-screenshot`
+
+</td>
+<td>
+
+Enables the screenshot command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`webview-fabric:deny-screenshot`
+
+</td>
+<td>
+
+Denies the screenshot command without any pre-configured scope.
 
 </td>
 </tr>

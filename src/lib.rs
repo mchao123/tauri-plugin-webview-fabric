@@ -10,12 +10,14 @@ mod corner_clip;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod devtools;
+#[cfg(windows)]
 mod surface;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
 pub use desktop::{
-    CookieKey, CookieSameSite, DocumentState, Fabric, FabricError, FramePolicy, IdleAction,
-    InitScript, KeepAlive, Navigation, PageCookie, PageInfo, PageOptions, ScriptTiming,
-    UserProfile, init,
+    CookieKey, CookieSameSite, DocumentState, Fabric, FabricError, FramePolicy, HistoryEntry,
+    HistorySnapshot, IdleAction, InitScript, KeepAlive, Navigation, PageCookie, PageInfo,
+    PageOptions, ScriptTiming, UserProfile, init,
 };

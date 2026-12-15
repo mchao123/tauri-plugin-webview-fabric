@@ -12,6 +12,12 @@ permissions = [
   "allow-unmount-page",
   "allow-close-page",
   "allow-navigate-page",
+  "allow-get-history",
+  "allow-clear-history",
+  "allow-control-page",
+  "allow-screenshot",
+  "allow-manage-native",
+
   "allow-apply-presentation",
   "allow-capture-frame",
   "allow-forward-mouse",

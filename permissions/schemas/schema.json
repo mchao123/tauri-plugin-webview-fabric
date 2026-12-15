@@ -331,6 +331,18 @@
           "markdownDescription": "Denies the capture_frame command without any pre-configured scope."
         },
         {
+          "description": "Enables the clear_browsing_data command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clear-browsing-data",
+          "markdownDescription": "Enables the clear_browsing_data command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clear_browsing_data command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clear-browsing-data",
+          "markdownDescription": "Denies the clear_browsing_data command without any pre-configured scope."
+        },
+        {
           "description": "Enables the clear_custom_profile command without any pre-configured scope.",
           "type": "string",
           "const": "allow-clear-custom-profile",
@@ -341,6 +353,18 @@
           "type": "string",
           "const": "deny-clear-custom-profile",
           "markdownDescription": "Denies the clear_custom_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the clear_history command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clear-history",
+          "markdownDescription": "Enables the clear_history command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clear_history command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clear-history",
+          "markdownDescription": "Denies the clear_history command without any pre-configured scope."
         },
         {
           "description": "Enables the clear_profile_cookies command without any pre-configured scope.",
@@ -365,6 +389,18 @@
           "type": "string",
           "const": "deny-close-page",
           "markdownDescription": "Denies the close_page command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the control_page command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-control-page",
+          "markdownDescription": "Enables the control_page command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the control_page command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-control-page",
+          "markdownDescription": "Denies the control_page command without any pre-configured scope."
         },
         {
           "description": "Enables the create_page command without any pre-configured scope.",
@@ -439,6 +475,18 @@
           "markdownDescription": "Denies the get_cookie command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_history command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-history",
+          "markdownDescription": "Enables the get_history command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_history command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-history",
+          "markdownDescription": "Denies the get_history command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_page command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-page",
@@ -485,6 +533,18 @@
           "type": "string",
           "const": "deny-list-pages",
           "markdownDescription": "Denies the list_pages command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the manage_native command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-manage-native",
+          "markdownDescription": "Enables the manage_native command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the manage_native command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-manage-native",
+          "markdownDescription": "Denies the manage_native command without any pre-configured scope."
         },
         {
           "description": "Enables the mount_page command without any pre-configured scope.",
@@ -535,6 +595,18 @@
           "markdownDescription": "Denies the resolve_hook command without any pre-configured scope."
         },
         {
+          "description": "Enables the screenshot command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-screenshot",
+          "markdownDescription": "Enables the screenshot command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the screenshot command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-screenshot",
+          "markdownDescription": "Denies the screenshot command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_cookie command without any pre-configured scope.",
           "type": "string",
           "const": "allow-set-cookie",
@@ -583,10 +655,10 @@
           "markdownDescription": "Denies the unmount_page command without any pre-configured scope."
         },
         {
-          "description": "Manage application-wide WebView pages from trusted local windows.\n#### This default permission set includes:\n\n- `allow-acquire-page`\n- `allow-release-page`\n- `allow-dispatch-script`\n- `allow-init-script`\n- `allow-create-page`\n- `allow-get-page`\n- `allow-list-pages`\n- `allow-mount-page`\n- `allow-unmount-page`\n- `allow-close-page`\n- `allow-navigate-page`\n- `allow-apply-presentation`\n- `allow-capture-frame`\n- `allow-forward-mouse`\n- `allow-forward-keyboard`\n- `allow-subscribe`\n- `allow-set-hooks`\n- `allow-resolve-hook`",
+          "description": "Manage application-wide WebView pages from trusted local windows.\n#### This default permission set includes:\n\n- `allow-acquire-page`\n- `allow-release-page`\n- `allow-dispatch-script`\n- `allow-init-script`\n- `allow-create-page`\n- `allow-get-page`\n- `allow-list-pages`\n- `allow-mount-page`\n- `allow-unmount-page`\n- `allow-close-page`\n- `allow-navigate-page`\n- `allow-get-history`\n- `allow-clear-history`\n- `allow-control-page`\n- `allow-screenshot`\n- `allow-manage-native`\n- `allow-apply-presentation`\n- `allow-capture-frame`\n- `allow-forward-mouse`\n- `allow-forward-keyboard`\n- `allow-subscribe`\n- `allow-set-hooks`\n- `allow-resolve-hook`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Manage application-wide WebView pages from trusted local windows.\n#### This default permission set includes:\n\n- `allow-acquire-page`\n- `allow-release-page`\n- `allow-dispatch-script`\n- `allow-init-script`\n- `allow-create-page`\n- `allow-get-page`\n- `allow-list-pages`\n- `allow-mount-page`\n- `allow-unmount-page`\n- `allow-close-page`\n- `allow-navigate-page`\n- `allow-apply-presentation`\n- `allow-capture-frame`\n- `allow-forward-mouse`\n- `allow-forward-keyboard`\n- `allow-subscribe`\n- `allow-set-hooks`\n- `allow-resolve-hook`"
+          "markdownDescription": "Manage application-wide WebView pages from trusted local windows.\n#### This default permission set includes:\n\n- `allow-acquire-page`\n- `allow-release-page`\n- `allow-dispatch-script`\n- `allow-init-script`\n- `allow-create-page`\n- `allow-get-page`\n- `allow-list-pages`\n- `allow-mount-page`\n- `allow-unmount-page`\n- `allow-close-page`\n- `allow-navigate-page`\n- `allow-get-history`\n- `allow-clear-history`\n- `allow-control-page`\n- `allow-screenshot`\n- `allow-manage-native`\n- `allow-apply-presentation`\n- `allow-capture-frame`\n- `allow-forward-mouse`\n- `allow-forward-keyboard`\n- `allow-subscribe`\n- `allow-set-hooks`\n- `allow-resolve-hook`"
         }
       ]
     }

@@ -124,8 +124,8 @@ In texture-enabled builds, plugin `init()` sets the process-wide `WEBVIEW2_ADDIT
 From the Tauri app root, install both packages.
 
 ```sh
-npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.4.0
-cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.4.0
+npm install @tauri-apps/api@^2.13.0 tauri-plugin-webview-fabric@^0.4.1
+cargo add --manifest-path src-tauri/Cargo.toml tauri-plugin-webview-fabric@0.4.1
 ```
 
 For local development, run `npm ci` in the plugin checkout. Use its directory as the npm dependency and a Cargo path dependency in `src-tauri/Cargo.toml`.
@@ -298,6 +298,49 @@ await mount.unmount();
 - `beforeMount`, `beforeMove` and `beforeClose` can veto operations. Only the active window handles `beforeWindowClose` and can select a previous mount token. All subscribed windows can observe `windowClosing`.
 - Handlers run in registration order within a window. Returning `false`, throwing or exceeding five seconds cancels the operation. Read snapshots inside hooks and avoid awaiting another write to the same page.
 - Listen for `created`, `mounted`, `moved`, `unmounted`, `closed`, `stateChanged`, `presentationChanged`, `loading`, `url`, `title`, `crashed` and `error`. Errors in post-operation handlers do not roll back changes. Check `WebviewError.code` for rejected calls.
+
+### Navigation history
+
+```ts
+await page.go("/settings.html", { waitUntil: "load" });
+const { entries, currentIndex } = await page.history.list();
+for (const entry of entries) {
+  console.log(entry.index, entry.title, entry.url, entry.index === currentIndex);
+}
+
+const previous = entries[currentIndex - 1];
+if (previous) await page.go(previous, { waitUntil: "load" });
+const current = await page.history.current();
+await page.history.clear();
+```
+
+`go(url)` behaves like `navigate(url)`. Numbers are relative offsets. Use `go(-2)` to go back twice. The shortcuts `back()`, `forward()` and `reload()` call `go(-1)`, `go(1)` and `go(0)`. All accept `{ waitUntil, timeout, signal }` and return a `NavigationResult` when a stage is specified.
+
+Indexes start at zero and describe one snapshot. Pass the full entry to `page.go(entry)` to distinguish duplicate URLs. Entries from another page or native instance fail with `STALE_HISTORY_ENTRY`. Missing entries and out-of-range offsets fail with `HISTORY_UNAVAILABLE`. Refresh the list on `historyChanged`.
+
+`history.clear()` keeps the current page and clears both directions. Wait for `load` first to avoid `PAGE_BUSY`. All windows sharing a page share its native history. Releasing the native view resets history. Use `acquire()` or `keepAlive: true` to retain it between mounts.
+
+Rust exposes `fabric.get_history(id, generation)`, `clear_history(id, generation)`, `go(id, generation, offset)` and `go_to_entry(id, generation, snapshot.native_generation, entry.id)`. Use `snapshot.entries.iter().enumerate()` for indexes.
+
+### Waits, page controls and native lifetime
+
+```ts
+const off = await page.once("title", event => console.log(event.value));
+await page.waitForURL(/settings/, { timeout: 5000 });
+await page.waitForSelector("#app", { state: "visible" });
+await page.waitForFunction(n => document.links.length >= n, [2]);
+await off();
+
+await page.setZoomFactor(1.25);
+await page.setMuted(true);
+const image = await page.screenshot({ format: "jpeg", quality: 90 });
+```
+
+- Page and global `once()` return an unsubscribe function. Use `page.waitForEvent("title", { filter: e => !!e.value })` for the next matching event. Waits default to 30 seconds and accept a cancellation `signal`.
+- `waitForURL` matches a full URL string or a regular expression. Selector states are `attached`, `detached`, `visible` (default) and `hidden`. `waitForFunction` runs a standalone predicate in the document until it returns a truthy value. Both DOM waits return `Promise<void>`.
+- Read current values with `getZoomFactor()` and `isMuted()`. Focus requires an active mount. `screenshot()` returns the viewport as a PNG `Uint8Array` by default. JPEG accepts `quality` from 0 to 100.
+- `WebviewFabric.listInfo()` returns snapshots only. `releaseNative()` preserves the logical page and rejects with `PAGE_BUSY` during loading or while mounted or leased. Use `recover()` on a crashed page and remount as needed.
+- Grant `webview-fabric:allow-clear-browsing-data` separately to trusted hosts for `await page.clearBrowsingData({ types: ["cache", "localStorage"] })`. Select `cache` (disk cache), `cookies`, `localStorage` or `indexedDB`. Clearing affects **every site and window sharing the live profile**.
 
 ## Rust API
 

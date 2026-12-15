@@ -1,10 +1,15 @@
 mod automation;
+mod controls;
 mod cookies;
+mod navigation;
 use crate::surface::{Layout, Presentation, close_child};
 use automation::*;
 pub use automation::{DocumentState, FramePolicy, InitScript, ScriptTiming};
+use controls::*;
 use cookies::*;
 pub use cookies::{CookieKey, CookieSameSite, PageCookie};
+use navigation::*;
+pub use navigation::{HistoryEntry, HistorySnapshot, Navigation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -189,6 +194,7 @@ fn profile_lock(root: &std::path::Path, name: &str, exclusive: bool) -> Result<s
 enum ProfileData {
     All,
     Cookies,
+    Selected(webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_BROWSING_DATA_KINDS),
 }
 
 async fn clear_live_profile(view: &Webview, data: ProfileData) -> Result<()> {
@@ -217,6 +223,7 @@ async fn clear_live_profile(view: &Webview, data: ProfileData) -> Result<()> {
                 .Profile()?
                 .cast::<ICoreWebView2Profile2>()?;
             match data {
+                ProfileData::Selected(kinds) => profile.ClearBrowsingData(kinds, &done),
                 ProfileData::All => profile.ClearBrowsingDataAll(&done),
                 ProfileData::Cookies => {
                     profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, &done)
@@ -301,13 +308,13 @@ struct Page {
     info: PageInfo,
     label: Option<String>,
     profile_lock: Option<std::fs::File>,
-    history: Vec<Slot>,
+    mount_history: Vec<Slot>,
     idle: u64,
     timer: Option<oneshot::Sender<()>>,
 }
 impl Page {
     fn active(&self) -> Option<&Slot> {
-        self.history
+        self.mount_history
             .last()
             .filter(|s| Some(&s.token) == self.info.active.as_ref())
     }
@@ -432,7 +439,7 @@ impl Fabric {
                     leases: HashMap::new(),
                     automation: Automation::default(),
                     info: info.clone(),
-                    history: vec![],
+                    mount_history: vec![],
                     label: None,
                     profile_lock: None,
                     idle: serial(),
@@ -623,7 +630,7 @@ impl Fabric {
         p.info.state = if reason == "close" {
             "closing"
         } else if reason == "crashed" {
-            p.history.clear();
+            p.mount_history.clear();
             p.info.active = None;
             "crashed"
         } else {
@@ -1077,12 +1084,12 @@ impl Fabric {
         }
         p.timer = None;
         p.idle = serial();
-        p.history
+        p.mount_history
             .retain(|s| s.token != slot.token && Some(s.token.as_str()) != replace);
         p.info.revision = serial();
         p.info.active = Some(slot.token.clone());
         p.info.state = "mounted";
-        p.history.push(slot);
+        p.mount_history.push(slot);
         self.event(
             if previous.is_some() {
                 "moved"
@@ -1100,7 +1107,7 @@ impl Fabric {
         }
         p.info.revision = serial();
         let token = p.info.active.take();
-        p.history.retain(|s| Some(&s.token) != token.as_ref());
+        p.mount_history.retain(|s| Some(&s.token) != token.as_ref());
         p.info.state = if p.label.is_some() {
             "suspended"
         } else {
@@ -1182,7 +1189,7 @@ async fn unmount_page(caller: Webview, id: String, generation: u64, token: Strin
             f.detach(&mut p).await?
         }
     } else {
-        p.history
+        p.mount_history
             .retain(|s| s.token != token || s.client != caller.label())
     }
     Ok(())
@@ -1222,7 +1229,7 @@ async fn apply_presentation(
         }
         return Err(error.into());
     }
-    let previous = p.history.last_mut().ok_or(err("INACTIVE_MOUNT"))?;
+    let previous = p.mount_history.last_mut().ok_or(err("INACTIVE_MOUNT"))?;
     let changed = previous.layout.presentation != layout.presentation;
     let presentation = layout.presentation;
     previous.layout = layout;
@@ -1342,108 +1349,6 @@ macro_rules! input {
 input!(forward_keyboard, forward_keyboard_event);
 input!(forward_mouse, forward_mouse_event);
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Navigation {
-    Navigate(String),
-    Reload,
-    Back,
-    Forward,
-    Stop,
-}
-impl Fabric {
-    fn target(&self, url: &str) -> Result<tauri::Url> {
-        Ok(match page_url(url)? {
-            WebviewUrl::External(u) => u,
-            WebviewUrl::App(_) => {
-                let mut base = tauri::Url::parse("http://tauri.localhost/").unwrap();
-                if cfg!(debug_assertions)
-                    && let Some(dev) = &self.0.config().build.dev_url
-                {
-                    base = dev.clone()
-                }
-                base.join(url).map_err(native)?
-            }
-            _ => return Err(err("INVALID_URL")),
-        })
-    }
-    pub async fn navigate(&self, id: &str, action: Navigation) -> Result<()> {
-        let g = self.get(id).await?.generation;
-        self.navigate_generation(id, g, action).await.map(|_| ())
-    }
-    async fn navigate_generation(&self, id: &str, g: u64, action: Navigation) -> Result<PageInfo> {
-        let entry = self.find(id)?;
-        let mut p = entry.lock().await;
-        p.check(g)?;
-        if p.label.is_none() {
-            match action {
-                Navigation::Navigate(url) => {
-                    page_url(&url)?;
-                    self.wake(&mut p, Some(url)).await
-                }
-                Navigation::Reload => self.wake(&mut p, None).await,
-                Navigation::Stop => Ok(()),
-                _ => Err(err("HISTORY_UNAVAILABLE")),
-            }?;
-            return Ok(p.info.clone());
-        }
-        if let Navigation::Navigate(url) = action {
-            let v = p.view(&self.0).ok_or(err("NATIVE_UNAVAILABLE"))?;
-            let target = self.target(&url)?;
-            v.navigate(target.clone()).map_err(native)?;
-            self.submitted(&mut p, target);
-            return Ok(p.info.clone());
-        }
-        if matches!(action, Navigation::Back) && !p.info.document.can_go_back
-            || matches!(action, Navigation::Forward) && !p.info.document.can_go_forward
-        {
-            return Err(err("HISTORY_UNAVAILABLE"));
-        }
-        let stop = matches!(action, Navigation::Stop);
-        let v = p.view(&self.0).ok_or(err("WINDOW_UNAVAILABLE"))?;
-        let (tx, rx) = oneshot::channel();
-        v.with_webview(move |platform| unsafe {
-            if tx.is_closed() {
-                return;
-            }
-            let r = platform
-                .controller()
-                .CoreWebView2()
-                .and_then(|core| match action {
-                    Navigation::Reload => core.Reload(),
-                    Navigation::Back => core.GoBack(),
-                    Navigation::Forward => core.GoForward(),
-                    _ => core.Stop(),
-                });
-            let _ = tx.send(r.map_err(|e| e.to_string()));
-        })
-        .map_err(native)?;
-        tokio::time::timeout(Duration::from_secs(3), rx)
-            .await
-            .map_err(|_| err("NATIVE_TIMEOUT"))?
-            .map_err(native)?
-            .map_err(|message| FabricError {
-                code: "NAVIGATION_FAILED",
-                message,
-            })?;
-        if !stop {
-            self.begin_navigation(&mut p)
-        }
-        Ok(p.info.clone())
-    }
-}
-#[tauri::command]
-async fn navigate_page(
-    app: AppHandle,
-    id: String,
-    generation: u64,
-    action: Navigation,
-) -> Result<PageInfo> {
-    Fabric(app)
-        .navigate_generation(&id, generation, action)
-        .await
-}
-
 impl Fabric {
     fn entries(&self) -> Vec<Entry> {
         self.reg().pages.lock().unwrap().values().cloned().collect()
@@ -1496,7 +1401,7 @@ impl Fabric {
             let mut target = None;
             if p.active().is_some() {
                 let choices: Vec<_> = p
-                    .history
+                    .mount_history
                     .iter()
                     .rev()
                     .filter(|s| {
@@ -1541,7 +1446,7 @@ impl Fabric {
                 return Err(err("OPERATION_IN_PROGRESS"));
             }
             if let Some(slot) = target {
-                if !p.history.iter().any(|s| s.token == slot.token) {
+                if !p.mount_history.iter().any(|s| s.token == slot.token) {
                     return Err(err("INACTIVE_MOUNT"));
                 }
                 self.place(&mut p, slot, None).await?;
@@ -1569,7 +1474,7 @@ impl Fabric {
                     self.event("stateChanged", &p.info, json!({}));
                 }
             }
-            p.history.retain(|s| s.window != window);
+            p.mount_history.retain(|s| s.window != window);
         }
         Ok(())
     }
@@ -1623,14 +1528,14 @@ impl Fabric {
                 self.destroy_native(&mut p, "host-lost").ok();
             }
             if active && let Some(token) = p.info.active.clone() {
-                p.history.retain(|s| s.token == token || !gone(s));
+                p.mount_history.retain(|s| s.token == token || !gone(s));
                 if !self.fallback(&mut p, &token).await
                     && let Err(e) = self.detach(&mut p).await
                 {
                     self.event("error", &p.info, json!({"error":e}));
                 }
             }
-            p.history.retain(|s| !gone(s));
+            p.mount_history.retain(|s| !gone(s));
         }
     }
 }
@@ -1796,6 +1701,12 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             forward_mouse,
             forward_keyboard,
             navigate_page,
+            get_history,
+            clear_history,
+            control_page,
+            screenshot,
+            manage_native,
+            clear_browsing_data,
             subscribe,
             set_hooks,
             resolve_hook
@@ -1835,7 +1746,7 @@ mod tests {
             },
             leases: HashMap::new(),
             automation: Automation::default(),
-            history: vec![],
+            mount_history: vec![],
             label: None,
             profile_lock: None,
             idle: 1,
@@ -1902,7 +1813,7 @@ mod tests {
     fn history_does_not_reactivate_without_a_commit() {
         let mut p = page();
         for token in ["a", "b"] {
-            p.history.push(Slot {
+            p.mount_history.push(Slot {
                 created: serial(),
                 client: token.into(),
                 window: token.into(),
@@ -1912,7 +1823,7 @@ mod tests {
         }
         p.info.active = Some("b".into());
         assert_eq!(p.active().unwrap().client, "b");
-        p.history.pop();
+        p.mount_history.pop();
         assert!(p.active().is_none());
         p.info.active = Some("a".into());
         assert_eq!(p.active().unwrap().client, "a");

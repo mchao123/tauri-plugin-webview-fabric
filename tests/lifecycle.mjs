@@ -64,6 +64,13 @@ Object.assign(globalThis, {
             });
             return page;
           }
+          case "get_history":
+            return {
+              currentIndex: 1, nativeGeneration: 77,
+              entries: [{ id: 101, url: "/" }, { id: 202, url: "/" }],
+            };
+          case "clear_history":
+            return p;
           case "list_pages":
             return [...records.values()];
           case "get_page":
@@ -305,4 +312,64 @@ test("preview backend validation, defaults and moves", async () => {
   assert.equal(moved.previewBackend, "jpeg");
   assert.equal(calls.findLast(c => c.cmd === "mount_page").layout.texture, false);
   await page.close();
+});
+
+test("navigation wrappers perform one dispatch, entries use ids instead of indexes", async () => {
+  const page = await fabric.create({ id: "stack", url: "/" });
+  const history = await page.history.list();
+  const entry = await page.history.current();
+  assert.equal(history.entries[0].index, 0);
+  assert.equal(entry.index, 1);
+  assert.equal(entry.id, 202);
+  const start = calls.length;
+  await page.back();
+  await page.forward();
+  await page.reload();
+  await page.navigate("/route");
+  await page.go("/route");
+  await page.go(-3);
+  await page.go(entry);
+  const commands = calls.slice(start);
+  assert.ok(commands.every(c => c.cmd === "navigate_page"));
+  assert.deepEqual(commands.map(c => c.action), [
+    {offset:-1}, {offset:1}, {offset:0}, {navigate:"/route"}, {navigate:"/route"},
+    {offset:-3}, {entry:{id:202,nativeGeneration:77}},
+  ]);
+  for (const invalid of [Infinity, NaN, 0.5, 2 ** 31])
+    await assert.rejects(page.go(invalid), { code: "INVALID_OPTIONS" });
+  await assert.rejects(page.go({...entry,generation: -1}), {code:"STALE_HISTORY_ENTRY"});
+  await page.history.clear();
+  assert.ok((await fabric.listInfo()).some(p=>p.id===page.id));
+  await page.dispose();
+  await assert.rejects(page.history.list(), {code:"HANDLE_DISPOSED"});
+  await assert.rejects(page.history.clear(), {code:"HANDLE_DISPOSED"});
+  await fabric.close(page.id);
+});
+
+test("one-shot listeners preserve vetoes and event waits clean up", async () => {
+  const page = await fabric.create({ id: "events", url: "/" });
+  let count = 0;
+  await fabric.once("title", () => count++);
+  await page.once("beforeClose", () => false);
+  channel.onmessage({type:"beforeClose",page:page.info,request:234});
+  await tick();
+  assert.equal(calls.find(c=>c.request===234).result, false);
+  let seen = 0;
+  const title = page.waitForEvent("title", {filter:e=>{seen++;return e.value==="two";}});
+  await tick();
+  for (const value of ["one","two"]) channel.onmessage({type:"title",page:page.info,value});
+  assert.equal((await title).value, "two");
+  channel.onmessage({type:"title",page:page.info,value:"three"});
+  await tick();
+  assert.equal(seen,2);
+  assert.equal(count,1);
+  await assert.rejects(page.waitForEvent("title",{timeout:10}),{code:"TIMEOUT"});
+  const abort = new AbortController();
+  const pending = page.waitForURL(/next/, {signal:abort.signal});
+  abort.abort();
+  await assert.rejects(pending,{code:"ABORTED"});
+  const closed = page.waitForEvent("closed",{timeout:1000});
+  await tick();
+  await page.close();
+  assert.equal((await closed).type,"closed");
 });

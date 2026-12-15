@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-control-page"
+description = "Enables the control_page command without any pre-configured scope."
+commands.allow = ["control_page"]
+
+[[permission]]
+identifier = "deny-control-page"
+description = "Denies the control_page command without any pre-configured scope."
+commands.deny = ["control_page"]

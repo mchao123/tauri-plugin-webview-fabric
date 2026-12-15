@@ -165,7 +165,7 @@ impl Fabric {
         }
     }
     pub(super) async fn fallback(&self, p: &mut Page, token: &str) -> bool {
-        for mut slot in p.history.clone().into_iter().rev().skip(1) {
+        for mut slot in p.mount_history.clone().into_iter().rev().skip(1) {
             if self.reg().closing.lock().unwrap().contains(&slot.window) {
                 continue;
             }
@@ -290,6 +290,7 @@ pub(super) async fn release_page(
     generation: u64,
     client_id: String,
     token: String,
+    polling: Option<bool>,
 ) -> Result<()> {
     let f = Fabric::new(caller.app_handle());
     let Ok(entry) = f.find(&id) else {
@@ -298,7 +299,16 @@ pub(super) async fn release_page(
     let mut p = entry.lock().await;
     if p.check(generation).is_ok() && p.leases.get(&token) == Some(&client_id) {
         p.leases.remove(&token);
-        p.automation.requests.remove(&token);
+        if p.automation.requests.remove(&token).is_some()
+            && polling == Some(true)
+            && let Some(view) = p.view(&f.0)
+        {
+            // Stop a pending renderer loop on timeout, abort or handle disposal.
+            let _ = view.eval(format!(
+                "window.dispatchEvent(new Event({}))",
+                json!(format!("wf-poll-{token}"))
+            ));
+        }
         f.schedule(&mut p)
     }
     Ok(())
